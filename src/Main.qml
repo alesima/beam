@@ -1,0 +1,216 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+ApplicationWindow {
+    id: win
+    width: 680
+    height: 460
+    minimumWidth: 560
+    minimumHeight: 380
+    visible: true
+    title: "Beam"
+    color: theme.background
+
+    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.accent: theme.accent
+    Material.background: theme.background
+    Material.foreground: theme.foreground
+
+    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    // Single-key shortcuts give way while the URL field has the keyboard, or
+    // typing stretches of text would fire them.
+    readonly property bool typing: urlField.activeFocus
+
+    onActiveChanged: backend.setMonitoring(active)
+
+    Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
+    Shortcut {
+        sequence: "Space"
+        enabled: !win.typing
+        onActivated: {
+            if (backend.playing || backend.paused)
+                backend.pauseToggle();
+            else if (backend.tvFound && urlField.text.trim() !== "")
+                backend.cast();
+        }
+    }
+    Shortcut { sequence: "Ctrl+D"; onActivated: backend.detectStream() }
+    Shortcut { sequence: "Ctrl+R"; onActivated: backend.scan() }
+
+    Item {
+        anchors.fill: parent
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 24
+            spacing: 16
+
+            Label {
+                text: qsTr("Cast to your TV")
+                font.pixelSize: 28
+                font.bold: true
+            }
+
+            Label {
+                objectName: "status"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: backend.statusText
+                color: theme.colors.muted || theme.foreground
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.preferredWidth: 110
+                    text: qsTr("TV")
+                    font.bold: true
+                }
+                Label {
+                    objectName: "tvName"
+                    Layout.fillWidth: true
+                    text: backend.tvFound ? backend.tvName : qsTr("Not found")
+                    elide: Text.ElideRight
+                }
+                Button {
+                    objectName: "scanButton"
+                    text: qsTr("Scan")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: !backend.scanning
+                    onClicked: backend.scan()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 122
+                visible: backend.tvModel !== ""
+                text: backend.tvModel
+                color: theme.colors.muted || theme.foreground
+                elide: Text.ElideRight
+            }
+
+            TextField {
+                id: urlField
+                objectName: "urlField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Stream URL")
+                Material.roundedScale: theme.radius
+                text: backend.sourceUrl
+                onTextEdited: backend.sourceUrl = text
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Button {
+                    objectName: "detectButton"
+                    text: qsTr("Detect from Stremio")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: backend.detectStream()
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: backend.streamDetected
+                    text: backend.sourceLabel !== "" ? backend.sourceLabel : qsTr("Stremio stream")
+                    color: theme.colors.muted || theme.foreground
+                    elide: Text.ElideRight
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                Button {
+                    id: castButton
+                    objectName: "castButton"
+                    text: qsTr("Cast")
+                    highlighted: true
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: backend.tvFound && urlField.text.trim() !== "" && !backend.busy
+                    onClicked: backend.cast()
+                    contentItem: Label {
+                        text: castButton.text
+                        font: castButton.font
+                        color: castButton.enabled ? theme.accentForeground : (theme.colors.muted || theme.foreground)
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+                Button {
+                    objectName: "pauseButton"
+                    text: backend.playing ? qsTr("Pause") : qsTr("Resume")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: (backend.playing || backend.paused) && !backend.busy
+                    onClicked: backend.pauseToggle()
+                }
+                Button {
+                    objectName: "stopButton"
+                    text: qsTr("Stop")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: (backend.playing || backend.paused) && !backend.busy
+                    onClicked: backend.stop()
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            Item { Layout.fillHeight: true }
+        }
+    }
+
+    Popup {
+        id: help
+        objectName: "help"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        ColumnLayout {
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Repeater {
+                model: [
+                    { keys: "Space", action: qsTr("Cast, or pause and resume") },
+                    { keys: "Ctrl+D", action: qsTr("Detect the Stremio stream") },
+                    { keys: "Ctrl+R", action: qsTr("Scan for TVs") },
+                    { keys: "?", action: qsTr("Show or hide the shortcuts") },
+                    { keys: "Q", action: qsTr("Quit") }
+                ]
+                delegate: RowLayout {
+                    required property var modelData
+                    spacing: 24
+
+                    Label {
+                        Layout.preferredWidth: 64
+                        text: modelData.keys
+                        color: theme.accent
+                        font.bold: true
+                    }
+                    Label { text: modelData.action }
+                }
+            }
+        }
+    }
+}

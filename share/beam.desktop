@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Beam
+Name[da]=Beam
+Name[pt]=Beam
+Comment=Cast a stream to the TV on this network
+Comment[da]=Send en stream til TV'et på dette netværk
+Comment[pt]=Transmitir um stream para a TV nesta rede
+Exec=beam %f
+Icon=beam
+Terminal=false
+Categories=Utility;
+StartupWMClass=beam

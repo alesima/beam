@@ -1,0 +1,303 @@
+// beam — cast a stream (from Stremio, via VLC) to the TV on this network.
+
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QGuiApplication>
+#include <QIcon>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QKeySequence>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QTimer>
+#include <QUrl>
+
+#include <cstdio>
+
+#include "backend.h"
+#include "theme.h"
+#include "translator.h"
+
+namespace {
+
+const char *usageText =
+    "Beam — cast a stream to the TV on this network\n"
+    "\n"
+    "Usage:\n"
+    "  beam open                     Open the window (default)\n"
+    "  beam check [--json]           Scan for a DLNA TV on this network\n"
+    "  beam source [--json]          Print the Stremio stream VLC is playing\n"
+    "  beam cast <url> [--title T] [--tv <description-url>] [--json]\n"
+    "                                  Play a URL on the TV (detects the Stremio\n"
+    "                                  stream when no URL is given)\n"
+    "  beam pause [--tv <url>] [--json]\n"
+    "                                  Pause or resume playback on the TV\n"
+    "  beam stop [--tv <url>] [--json]\n"
+    "                                  Stop playback on the TV\n"
+    "  beam status [--tv <url>] [--json]\n"
+    "                                  Report the TV's playback state\n"
+    "\n"
+    "Exit code 0 means the command did its job; 1 means it could not.\n";
+
+// Runs the event loop until pred() holds or the timeout passes; returns pred().
+bool waitUntil(const std::function<bool()> &pred, int timeoutMs) {
+    if (pred())
+        return true;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setInterval(100);
+    QObject::connect(&timer, &QTimer::timeout, &loop, [&loop, &pred] {
+        if (pred())
+            loop.quit();
+    });
+    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+    timer.start();
+    loop.exec();
+    return pred();
+}
+
+QString flagValue(const QStringList &args, const QString &flag) {
+    const int at = args.indexOf(flag);
+    return at >= 0 && at + 1 < args.size() ? args.at(at + 1) : QString();
+}
+
+void printJson(const QJsonObject &object) {
+    std::printf("%s\n", QJsonDocument(object).toJson(QJsonDocument::Compact).constData());
+}
+
+int runCli(Backend &backend, const QStringList &args) {
+    const QString command = args.value(1);
+    const bool json = args.contains("--json");
+    const QString tvOption = flagValue(args, "--tv");
+    const int timeoutMs = flagValue(args, "--timeout").toInt() * 1000 > 0
+                              ? flagValue(args, "--timeout").toInt() * 1000
+                              : 30000;
+
+    // Waits for one Backend finished-signal, disconnecting afterwards so the
+    // lambda, which captures stack flags by reference, can never fire again.
+    auto waitSignal = [&](auto signal, int timeout, bool *result = nullptr) -> bool {
+        bool done = false;
+        const QMetaObject::Connection connection =
+            QObject::connect(&backend, signal, &backend, [&, result](bool value) {
+                if (result)
+                    *result = value;
+                done = true;
+            });
+        const bool arrived = waitUntil([&] { return done; }, timeout);
+        QObject::disconnect(connection);
+        return arrived;
+    };
+    auto ensureTv = [&]() -> bool {
+        if (!tvOption.isEmpty()) {
+            backend.setDescriptionUrl(tvOption);
+            bool done = false;
+            bool found = false;
+            backend.fetchDescription(QUrl(tvOption), [&](bool ok) {
+                found = ok;
+                done = true;
+            });
+            return waitUntil([&] { return done; }, timeoutMs) && found;
+        }
+        backend.scan();
+        return waitUntil([&] { return !backend.scanning(); }, timeoutMs) && backend.tvFound();
+    };
+    auto refresh = [&]() -> bool {
+        bool ok = false;
+        backend.refreshState();
+        return waitSignal(&Backend::actionFinished, 15000, &ok) && ok;
+    };
+    auto stateName = [&]() {
+        if (backend.playing())
+            return QStringLiteral("playing");
+        if (backend.paused())
+            return QStringLiteral("paused");
+        return QStringLiteral("stopped");
+    };
+    auto report = [&](const QJsonObject &extra) {
+        QJsonObject object = extra;
+        object["state"] = stateName();
+        object["tv"] = backend.tvName();
+        if (json)
+            printJson(object);
+        else
+            std::printf("TV: %s (model %s)\nState: %s\n", qPrintable(backend.tvName()),
+                        qPrintable(backend.tvModel()), qPrintable(stateName()));
+    };
+
+    if (command == "check") {
+        backend.scan();
+        const bool found = waitUntil([&] { return !backend.scanning(); }, timeoutMs) && backend.tvFound();
+        if (json) {
+            printJson({{"found", found}, {"tv", backend.tvName()}, {"model", backend.tvModel()}});
+        } else if (found) {
+            std::printf("Found: %s (%s)\n", qPrintable(backend.tvName()), qPrintable(backend.tvModel()));
+        } else {
+            std::fprintf(stderr, "No DLNA TV found on this network.\n");
+        }
+        return found ? 0 : 1;
+    }
+
+    if (command == "source") {
+        backend.detectStream();
+        if (!backend.streamDetected() && backend.sourceUrl().isEmpty()) {
+            if (!json)
+                std::fprintf(stderr, "No Stremio stream is playing in VLC or mpv.\n");
+            else
+                printJson({{"found", false}});
+            return 1;
+        }
+        if (json)
+            printJson({{"found", true}, {"url", backend.sourceUrl()}, {"label", backend.sourceLabel()}});
+        else
+            std::printf("%s\n", qPrintable(backend.sourceUrl()));
+        return 0;
+    }
+
+    if (command == "cast") {
+        QString url;
+        for (int i = 2; i < args.size(); ++i) {
+            if (!args.at(i).startsWith('-') && !args.value(i - 1).startsWith('-'))
+                url = args.at(i);
+        }
+        if (url.isEmpty()) {
+            backend.detectStream();
+            url = backend.sourceUrl();
+        }
+        if (url.isEmpty()) {
+            std::fprintf(stderr, "No stream URL given and none detected.\n");
+            return 1;
+        }
+        if (!ensureTv())
+            return 1;
+        backend.setSourceUrl(url);
+        const QString title = flagValue(args, "--title");
+        if (!title.isEmpty())
+            backend.setSourceLabel(title);
+        bool ok = false;
+        backend.cast();
+        if (!waitSignal(&Backend::castFinished, 60000, &ok) || !ok) {
+            std::fprintf(stderr, "The TV did not start playback: %s\n", qPrintable(backend.statusText()));
+            return 1;
+        }
+        refresh();
+        report({{"url", url}});
+        return backend.playing() || backend.paused() ? 0 : 1;
+    }
+
+    if (command == "pause") {
+        if (!ensureTv() || !refresh())
+            return 1;
+        backend.pauseToggle();
+        const bool toggled = waitSignal(&Backend::actionFinished, 15000);
+        refresh();
+        report({});
+        return toggled ? 0 : 1;
+    }
+
+    if (command == "stop") {
+        if (!ensureTv())
+            return 1;
+        backend.stop();
+        const bool stopped = waitSignal(&Backend::actionFinished, 30000);
+        refresh();
+        report({});
+        return stopped ? 0 : 1;
+    }
+
+    if (command == "status") {
+        if (!ensureTv() || !refresh())
+            return 1;
+        report({});
+        return 0;
+    }
+
+    std::fprintf(stderr, "%s", usageText);
+    return 2;
+}
+
+} // namespace
+
+int main(int argc, char *argv[]) {
+    QStringList args;
+    for (int i = 0; i < argc; ++i)
+        args << QString::fromLocal8Bit(argv[i]);
+    const bool cli = args.size() > 1 && args.at(1) != "open";
+    if (cli)
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+
+    QGuiApplication app(argc, argv);
+    app.setApplicationName("beam");
+    app.setApplicationVersion("0.1.0");
+
+    // Matches the window to beam.desktop, so the compositor (Wayland app_id)
+    // and the launcher pick up the installed icon. The compiled-in copy covers
+    // a run from build/, and needs qt6-svg's icon engine.
+    app.setDesktopFileName("beam");
+    app.setWindowIcon(QIcon::fromTheme("beam", QIcon(":/beam.svg")));
+
+    QQuickStyle::setStyle("Material");
+
+    // Installed before anything is translated, and every qsTr() binding is
+    // re-evaluated when the Omarchy language changes.
+    Translator translator;
+    app.installTranslator(&translator);
+
+    Theme theme;
+    Backend backend;
+    QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
+
+    if (args.contains("--help") || args.contains("-h")) {
+        std::printf("%s", usageText);
+        return 0;
+    }
+    if (args.contains("--version")) {
+        std::printf("beam 0.1.0\n");
+        return 0;
+    }
+    if (cli)
+        return runCli(backend, args);
+
+    backend.start();
+
+    QQmlApplicationEngine engine;
+    QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+    engine.rootContext()->setContextProperty("translator", &translator);
+    engine.rootContext()->setContextProperty("theme", &theme);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.load(QUrl("qrc:/Main.qml"));
+    if (engine.rootObjects().isEmpty())
+        return 1;
+
+    // `omarchy agent look app` runs the app offscreen with these set, to see
+    // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
+    // press the keys in OMARCHY_LOOK_KEYS through the window's Shortcuts,
+    // save it once it has settled, and quit.
+    if (const QString shot = qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT"); !shot.isEmpty()) {
+        const QStringList size = qEnvironmentVariable("OMARCHY_LOOK_SIZE").split('x');
+        if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()); window && size.size() == 2)
+            window->resize(size[0].toInt(), size[1].toInt());
+        const QStringList keys = qEnvironmentVariable("OMARCHY_LOOK_KEYS").split(' ', Qt::SkipEmptyParts);
+        for (int i = 0; i < keys.size(); ++i) {
+            QTimer::singleShot(800 + i * 300, &app, [&engine, key = QKeySequence(keys[i])] {
+                for (QObject *shortcut : engine.rootObjects().constFirst()->findChildren<QObject *>()) {
+                    if (qstrcmp(shortcut->metaObject()->className(), "QQuickShortcut") == 0
+                        && shortcut->property("enabled").toBool()
+                        && QKeySequence(shortcut->property("sequence").toString()) == key) {
+                        QMetaObject::invokeMethod(shortcut, "activated");
+                        break;
+                    }
+                }
+            });
+        }
+        const int delay = qEnvironmentVariableIsSet("OMARCHY_LOOK_DELAY_MS") ? qEnvironmentVariableIntValue("OMARCHY_LOOK_DELAY_MS") : 1500;
+        QTimer::singleShot(800 + keys.size() * 300 + delay, &app, [&engine, shot] {
+            if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()))
+                window->grabWindow().save(shot);
+            QCoreApplication::quit();
+        });
+    }
+
+    return app.exec();
+}

@@ -1,0 +1,736 @@
+#include "backend.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHostAddress>
+#include <QNetworkAccessManager>
+#include <QNetworkDatagram>
+#include <QNetworkInterface>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QRegularExpression>
+#include <QTimer>
+#include <QUdpSocket>
+#include <QXmlStreamReader>
+
+namespace {
+
+QString xmlEscape(const QString &text) {
+    QString escaped = text;
+    escaped.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;");
+    return escaped;
+}
+
+QString tagText(const QByteArray &xml, const QString &tag) {
+    // The description documents Beam reads are small and flat enough that a
+    // targeted search beats a full parse, and stays forgiving of the extra
+    // elements each maker adds.
+    static const QRegularExpression pattern(R"(<TAG>([^<]*)</TAG>)");
+    const QString expression = QString(pattern.pattern()).replace("TAG", tag);
+    const auto match = QRegularExpression(expression).match(QString::fromUtf8(xml));
+    return match.hasMatch() ? match.captured(1) : QString();
+}
+
+} // namespace
+
+Backend::Backend(QObject *parent) : QObject(parent) {
+    m_net = new QNetworkAccessManager(this);
+    m_ssdp = new QUdpSocket(this);
+    m_ssdpTimer = new QTimer(this);
+    m_ssdpTimer->setSingleShot(true);
+    m_poll = new QTimer(this);
+    m_poll->setInterval(4000);
+    connect(m_poll, &QTimer::timeout, this, [this] { refreshState(); });
+    connect(m_ssdpTimer, &QTimer::timeout, this, [this] {
+        m_scanIsSsdpPhase = false;
+        // No multicast answer (many routers block client-to-client multicast):
+        // probe the subnet directly at the description URL Samsung TVs use.
+        const QString local = lanIpv4();
+        if (!local.isEmpty()) {
+            const QString base = local.left(local.lastIndexOf('.') + 1);
+            // Routers' ARP caches already know the regulars; they answer first.
+            QFile arp(QStringLiteral("/proc/net/arp"));
+            if (arp.open(QIODevice::ReadOnly)) {
+                const QStringList lines = QString::fromUtf8(arp.readAll()).split('\n');
+                for (const QString &line : lines.mid(1)) {
+                    const QString neighbour = line.simplified().split(' ').value(0);
+                    if (neighbour.startsWith(base) && neighbour != local && !m_scanQueue.contains(neighbour))
+                        m_scanQueue.append(neighbour);
+                }
+            }
+            for (int i = 1; i < 255; ++i) {
+                const QString host = base + QString::number(i);
+                if (host != local && !m_scanQueue.contains(host))
+                    m_scanQueue.append(host);
+            }
+        }
+        probeHosts();
+    });
+    connect(m_ssdp, &QUdpSocket::readyRead, this, [this] {
+        if (!m_scanIsSsdpPhase)
+            return;
+        while (m_ssdp->hasPendingDatagrams()) {
+            const QString response = QString::fromUtf8(m_ssdp->receiveDatagram().data());
+            static const QRegularExpression location(R"([Ll]ocation:\s*([^\r\n]+))");
+            const auto match = location.match(response);
+            if (match.hasMatch()) {
+                const QUrl url(match.captured(1).trimmed());
+                fetchDescription(url, [this](bool found) {
+                    if (found)
+                        finishScan(true);
+                });
+            }
+        }
+    });
+    refreshStatus();
+}
+
+void Backend::start() {
+    detectStream();
+    scan();
+}
+
+void Backend::setBusy(bool busy) {
+    if (m_busy == busy)
+        return;
+    m_busy = busy;
+    emit busyChanged();
+}
+
+void Backend::setState(State state, int errorCode) {
+    m_state = state;
+    m_errorCode = errorCode;
+    refreshStatus();
+    const bool pollWanted = m_monitoring && (state == State::Playing || state == State::Paused);
+    if (pollWanted && !m_poll->isActive())
+        m_poll->start();
+    else if (!pollWanted)
+        m_poll->stop();
+}
+
+void Backend::refreshStatus() {
+    QString text;
+    switch (m_state) {
+    case State::Idle:
+        text = tr("Scan for a TV to begin.");
+        break;
+    case State::Scanning:
+        text = tr("Scanning for TVs…");
+        break;
+    case State::Ready:
+        text = m_tvFound ? tr("Ready: %1").arg(m_tvName) : tr("No TV found on this network.");
+        break;
+    case State::Working:
+        text = tr("Contacting the TV…");
+        break;
+    case State::Playing:
+        text = tr("Playing on %1").arg(m_tvName);
+        break;
+    case State::Paused:
+        text = tr("Paused on %1").arg(m_tvName);
+        break;
+    case State::Stopped:
+        text = tr("Stopped.");
+        break;
+    case State::Error:
+        if (m_errorCode > 0)
+            text = tr("The TV returned error %1.").arg(m_errorCode);
+        else if (m_errorCode == -1)
+            text = tr("No TV found yet. Scan for TVs first.");
+        else if (m_errorCode == -2)
+            text = tr("Enter a stream URL first.");
+        else if (m_errorCode == -3)
+            text = tr("No Stremio stream is playing in VLC or mpv.");
+        else
+            text = tr("Something went wrong. Check that the TV is on and on the same network.");
+        break;
+    }
+    if (text != m_statusText) {
+        m_statusText = text;
+        emit statusChanged();
+    }
+}
+
+void Backend::setSourceUrl(const QString &url) {
+    const QString trimmed = url.trimmed();
+    if (trimmed == m_sourceUrl)
+        return;
+    m_sourceUrl = trimmed;
+    m_streamDetected = false;
+    m_sourceLabel.clear();
+    emit sourceUrlChanged();
+    emit sourceChanged();
+}
+
+void Backend::setDescriptionUrl(const QString &url) {
+    m_descriptionUrl = url;
+    m_controlUrl.clear();
+    m_tvFound = true;
+    if (m_tvName.isEmpty())
+        m_tvName = url;
+    emit tvChanged();
+}
+
+void Backend::setSourceLabel(const QString &label) {
+    if (label == m_sourceLabel)
+        return;
+    m_sourceLabel = label;
+    emit sourceChanged();
+}
+
+void Backend::setMonitoring(bool active) {
+    m_monitoring = active;
+    updatePollTimer();
+}
+
+void Backend::updatePollTimer() {
+    if (m_monitoring && (m_state == State::Playing || m_state == State::Paused)) {
+        if (!m_poll->isActive())
+            m_poll->start();
+    } else {
+        m_poll->stop();
+    }
+}
+
+// --- pure helpers -----------------------------------------------------------
+
+QString Backend::mimeForUrl(const QUrl &url) {
+    const QString suffix = QFileInfo(url.path()).suffix().toLower();
+    if (suffix == "mp4")
+        return "video/mp4";
+    if (suffix == "mkv")
+        return "video/x-matroska";
+    if (suffix == "avi")
+        return "video/x-msvideo";
+    if (suffix == "ts")
+        return "video/vnd.dlna.mpeg-tts";
+    if (suffix == "webm")
+        return "video/webm";
+    if (suffix == "mov")
+        return "video/quicktime";
+    if (suffix == "mpg" || suffix == "mpeg")
+        return "video/mpeg";
+    return {};
+}
+
+QString Backend::protocolInfoFor(const QUrl &url, const QString &mimeOverride, const QString &features) {
+    QString mime = mimeOverride.split(';').value(0).trimmed().toLower();
+    if (mime.isEmpty())
+        mime = mimeForUrl(url);
+    if (mime.isEmpty())
+        mime = "application/octet-stream";
+    // A stream with no file extension (Stremio's token URL) declares "*" here
+    // and the TV answers error 714, Illegal MIME type; the caller probes the
+    // real Content-Type instead and passes it as the override.
+    if (mime == "video/mp4" && features == "*")
+        // Samsung's player rejects a plain video/mp4 declaration and answers
+        // "not supported"; naming the HD AVC profile it advertises is accepted.
+        return "http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HD_720p_AAC;DLNA.ORG_CI=0";
+    return "http-get:*:" + mime + ":" + (features.isEmpty() ? "*" : features);
+}
+
+QString Backend::didlMetadata(const QString &title, const QUrl &url) {
+    return didlMetadata(title, url, {}, "*");
+}
+
+QString Backend::didlMetadata(const QString &title, const QUrl &url, const QString &mimeOverride,
+                              const QString &features) {
+    QString shown = title.trimmed();
+    if (shown.isEmpty()) {
+        shown = QFileInfo(url.path()).fileName();
+        if (shown.isEmpty() || !shown.contains('.'))
+            shown = QStringLiteral("Stremio stream");
+    }
+    QString mime = mimeOverride.split(';').value(0).trimmed().toLower();
+    if (mime.isEmpty())
+        mime = mimeForUrl(url);
+    const QString upnpClass = mime.startsWith("video/") || mime.isEmpty()
+                                  ? "object.item.videoItem"
+                                  : "object.item";
+    return "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
+           "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+           "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
+           "<item id=\"0\" parentID=\"-1\" restricted=\"false\">"
+           "<dc:title>" + xmlEscape(shown) + "</dc:title>"
+           "<upnp:class>" + upnpClass + "</upnp:class>"
+           "<res protocolInfo=\"" + protocolInfoFor(url, mimeOverride, features) + "\">"
+           + xmlEscape(url.toString()) + "</res>"
+           "</item></DIDL-Lite>";
+}
+
+QByteArray Backend::soapEnvelope(const QString &action, const QString &inner) {
+    const QString body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                         "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+                         "<s:Body><u:" + action + " xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+                         + inner + "</u:" + action + "></s:Body></s:Envelope>";
+    return body.toUtf8();
+}
+
+QString Backend::setUriInner(const QUrl &url, const QString &metadata) {
+    // CurrentURIMetaData is a string holding XML. Samsung's parser does not
+    // read it back out of a CDATA section — it answers error 714, Illegal
+    // MIME type — so it goes out as escaped text, the way DLNA expects.
+    return "<InstanceID>0</InstanceID><CurrentURI>" + xmlEscape(url.toString())
+           + "</CurrentURI><CurrentURIMetaData>" + xmlEscape(metadata) + "</CurrentURIMetaData>";
+}
+
+QString Backend::rewriteLocalhost(const QUrl &url, const QString &lanIp) {
+    if (lanIp.isEmpty())
+        return url.toString();
+    const QString host = url.host();
+    if (host == "127.0.0.1" || host == "localhost" || host == "0.0.0.0") {
+        QUrl rewritten = url;
+        rewritten.setHost(lanIp);
+        return rewritten.toString();
+    }
+    return url.toString();
+}
+
+QString Backend::streamUrlFromArgs(const QStringList &args) {
+    QString firstHttp;
+    for (const QString &arg : args.mid(1)) {
+        if (arg.startsWith("http://127.0.0.1:11470/") || arg.startsWith("http://localhost:11470/"))
+            return arg;
+        if (firstHttp.isEmpty() && (arg.startsWith("http://") || arg.startsWith("https://")))
+            firstHttp = arg;
+    }
+    return firstHttp;
+}
+
+QString Backend::detectStreamInProc(const QString &root) {
+    const QDir proc(root);
+    for (const QFileInfo &entry : proc.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool numeric = true;
+        for (const QChar c : entry.fileName())
+            numeric = numeric && c.isDigit();
+        if (!numeric)
+            continue;
+        QFile cmdline(entry.filePath() + "/cmdline");
+        if (!cmdline.open(QIODevice::ReadOnly))
+            continue;
+        QStringList args = QString::fromUtf8(cmdline.readAll()).split('\0');
+        while (!args.isEmpty() && args.last().isEmpty())
+            args.removeLast();
+        if (args.isEmpty())
+            continue;
+        const QString exe = QFileInfo(args.first()).fileName().toLower();
+        if (!exe.contains("vlc") && !exe.contains("mpv"))
+            continue;
+        const QString url = streamUrlFromArgs(args);
+        if (!url.isEmpty())
+            return url;
+    }
+    return {};
+}
+
+bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control) {
+    const QString type = tagText(xml, "deviceType");
+    if (!type.contains("MediaRenderer"))
+        return false;
+    if (name)
+        *name = tagText(xml, "friendlyName");
+    if (model)
+        *model = tagText(xml, "modelName");
+    if (control) {
+        // The AVTransport service's controlURL follows its serviceType.
+        static const QRegularExpression service(R"(<service>(.*?)</service>)",
+                                                QRegularExpression::DotMatchesEverythingOption);
+        static const QRegularExpression typeTag(R"(<serviceType>([^<]*)</serviceType>)");
+        static const QRegularExpression controlTag(R"(<controlURL>([^<]*)</controlURL>)");
+        control->clear();
+        const QString text = QString::fromUtf8(xml);
+        auto it = service.globalMatch(text);
+        while (it.hasNext()) {
+            const QString block = it.next().captured(1);
+            if (typeTag.match(block).captured(1).contains("AVTransport")) {
+                *control = controlTag.match(block).captured(1);
+                break;
+            }
+        }
+        if (control->isEmpty())
+            return false;
+    }
+    return true;
+}
+
+QString Backend::transportStateFromXml(const QByteArray &xml) {
+    return tagText(xml, "CurrentTransportState");
+}
+
+int Backend::upnpErrorCode(const QByteArray &xml) {
+    const QString code = tagText(xml, "errorCode");
+    return code.isEmpty() ? 0 : code.toInt();
+}
+
+QString Backend::lanIpv4() {
+    QString ifaceName;
+    QFile route(QStringLiteral("/proc/net/route"));
+    if (route.open(QIODevice::ReadOnly)) {
+        const QStringList lines = QString::fromUtf8(route.readAll()).split('\n');
+        for (const QString &line : lines.mid(1)) {
+            const QStringList fields = line.simplified().split(' ');
+            if (fields.size() > 2 && fields.value(1) == "00000000") {
+                ifaceName = fields.value(0);
+                break;
+            }
+        }
+    }
+    auto ipv4Of = [](const QNetworkInterface &iface) {
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            const QHostAddress address = entry.ip();
+            if (address.protocol() == QAbstractSocket::IPv4Protocol && !address.isLoopback())
+                return address.toString();
+        }
+        return QString();
+    };
+    if (!ifaceName.isEmpty()) {
+        const QString found = ipv4Of(QNetworkInterface::interfaceFromName(ifaceName));
+        if (!found.isEmpty())
+            return found;
+    }
+    for (const QNetworkInterface &iface : QNetworkInterface::allInterfaces()) {
+        if (iface.flags().testFlag(QNetworkInterface::IsUp) && !iface.flags().testFlag(QNetworkInterface::IsLoopBack)) {
+            const QString found = ipv4Of(iface);
+            if (!found.isEmpty())
+                return found;
+        }
+    }
+    return {};
+}
+
+// --- network primitives -------------------------------------------------------
+
+void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Beam/0.1.0");
+    request.setTransferTimeout(5000);
+    QNetworkReply *reply = m_net->get(request);
+    connect(reply, &QNetworkReply::finished, this, [reply, callback] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        reply->deleteLater();
+        callback(reply->error() == QNetworkReply::NoError && status == 200, body, status);
+    });
+}
+
+void Backend::soapCall(const QString &action, const QString &inner, ReplyCallback callback) {
+    if (m_controlUrl.isEmpty()) {
+        callback(false, {}, 0);
+        return;
+    }
+    QNetworkRequest request{QUrl(m_controlUrl)};
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "text/xml; charset=\"utf-8\"");
+    request.setRawHeader("SOAPACTION",
+                         ("\"urn:schemas-upnp-org:service:AVTransport:1#" + action + "\"").toUtf8());
+    request.setTransferTimeout(30000);
+    QNetworkReply *reply = m_net->post(request, soapEnvelope(action, inner));
+    connect(reply, &QNetworkReply::finished, this, [reply, callback] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        reply->deleteLater();
+        callback(reply->error() == QNetworkReply::NoError && status == 200, body, status);
+    });
+}
+
+void Backend::fetchDescription(const QUrl &url, const std::function<void(bool)> &done) {
+    httpGet(url, [this, url, done](bool ok, const QByteArray &body, int) {
+        QString name, model, control;
+        if (!ok || !parseDescription(body, &name, &model, &control)) {
+            done(false);
+            return;
+        }
+        m_descriptionUrl = url.toString();
+        m_controlUrl = url.resolved(QUrl(control)).toString();
+        m_tvName = name;
+        m_tvModel = model;
+        m_tvFound = true;
+        emit tvChanged();
+        done(true);
+    });
+}
+
+// --- scanning -------------------------------------------------------------
+
+void Backend::scan() {
+    if (m_scanning)
+        return;
+    m_scanning = true;
+    emit scanningChanged();
+    setState(State::Scanning);
+    m_scanIsSsdpPhase = true;
+    m_scanQueue.clear();
+    const QString message = "M-SEARCH * HTTP/1.1\r\n"
+                            "HOST: 239.255.255.250:1900\r\n"
+                            "MAN: \"ssdp:discover\"\r\n"
+                            "MX: 3\r\n"
+                            "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
+    m_ssdp->writeDatagram(message.toUtf8(), QHostAddress("239.255.255.250"), 1900);
+    m_ssdpTimer->start(2500);
+}
+
+void Backend::finishScan(bool found) {
+    if (!m_scanning)
+        return;
+    // Mark done before aborting, so the aborted replies' callbacks, which
+    // run as they fail, cannot finish the scan a second time.
+    m_scanning = false;
+    m_scanIsSsdpPhase = false;
+    for (QNetworkReply *reply : m_scanReplies)
+        reply->abort();
+    m_scanReplies.clear();
+    m_scanInFlight = 0;
+    m_scanQueue.clear();
+    if (!found) {
+        m_tvFound = false;
+        m_tvName.clear();
+        m_tvModel.clear();
+        m_controlUrl.clear();
+        emit tvChanged();
+    }
+    emit scanningChanged();
+    setState(State::Ready);
+    emit scanFinished();
+}
+
+void Backend::probeHosts() {
+    if (!m_scanning)
+        return;
+    while (m_scanInFlight < 24 && !m_scanQueue.isEmpty()) {
+        const QString host = m_scanQueue.takeFirst();
+        ++m_scanInFlight;
+        QNetworkRequest request(QUrl("http://" + host + ":9197/dmr"));
+        request.setHeader(QNetworkRequest::UserAgentHeader, "Beam/0.1.0");
+        request.setTransferTimeout(1200);
+        QNetworkReply *reply = m_net->get(request);
+        m_scanReplies.append(reply);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, host] {
+            m_scanReplies.removeAll(reply);
+            --m_scanInFlight;
+            const QByteArray body = reply->readAll();
+            const bool ok = reply->error() == QNetworkReply::NoError
+                            && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
+            reply->deleteLater();
+            if (m_scanning && ok) {
+                QString name, model, control;
+                if (parseDescription(body, &name, &model, &control)) {
+                    m_descriptionUrl = "http://" + host + ":9197/dmr";
+                    m_controlUrl = QUrl(m_descriptionUrl).resolved(QUrl(control)).toString();
+                    m_tvName = name;
+                    m_tvModel = model;
+                    m_tvFound = true;
+                    emit tvChanged();
+                    finishScan(true);
+                    return;
+                }
+            }
+            if (m_scanning) {
+                if (m_scanQueue.isEmpty() && m_scanInFlight == 0)
+                    finishScan(false);
+                else
+                    probeHosts();
+            }
+        });
+    }
+    if (m_scanning && m_scanQueue.isEmpty() && m_scanInFlight == 0)
+        finishScan(false);
+}
+
+// --- stream detection -------------------------------------------------------
+
+void Backend::detectStream() {
+    const QString url = detectStreamInProc(QStringLiteral("/proc"));
+    if (url.isEmpty()) {
+        m_streamDetected = false;
+        m_sourceLabel.clear();
+        emit sourceChanged();
+        setState(State::Error, -3);
+        return;
+    }
+    setSourceUrl(url);
+    const QString fileName = QFileInfo(QUrl(url).path()).fileName();
+    m_sourceLabel = fileName.contains('.') ? fileName : QString();
+    m_streamDetected = true;
+    emit sourceChanged();
+}
+
+// --- transport ----------------------------------------------------------------
+
+void Backend::cast() {
+    if (m_busy)
+        return;
+    if (m_descriptionUrl.isEmpty()) {
+        setState(State::Error, -1);
+        return;
+    }
+    const QUrl source(m_sourceUrl);
+    if (!source.isValid() || (!source.scheme().startsWith("http"))) {
+        setState(State::Error, -2);
+        return;
+    }
+    setBusy(true);
+    setState(State::Working);
+    if (m_controlUrl.isEmpty()) {
+        fetchDescription(QUrl(m_descriptionUrl), [this](bool found) {
+            if (!found) {
+                setBusy(false);
+                setState(State::Error, 0);
+                emit castFinished(false);
+                return;
+            }
+            startCast();
+        });
+    } else {
+        startCast();
+    }
+}
+
+void Backend::probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done) {
+    // Asking the server what it is about to send — Stremio answers HEAD with
+    // the container's Content-Type and its DLNA content features — is what
+    // keeps the TV from answering error 714 on extensionless stream URLs.
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, "Beam/0.1.0");
+    request.setRawHeader("GetContentFeatures.dlna.org", "1");
+    request.setTransferTimeout(5000);
+    QNetworkReply *reply = m_net->head(request);
+    connect(reply, &QNetworkReply::finished, this, [reply, done] {
+        QString mime = reply->header(QNetworkRequest::ContentTypeHeader).toString()
+                           .split(';').value(0).trimmed().toLower();
+        QString features = QString::fromUtf8(reply->rawHeader("contentFeatures.dlna.org")).trimmed();
+        if (features.isEmpty())
+            features = "*";
+        reply->deleteLater();
+        done(mime, features);
+    });
+}
+
+void Backend::startCast() {
+    const QUrl url(rewriteLocalhost(QUrl(m_sourceUrl), lanIpv4()));
+    const QString title = m_sourceLabel.isEmpty() ? QFileInfo(url.path()).fileName() : m_sourceLabel;
+    probeMime(url, [this, url, title](const QString &mime, const QString &features) {
+        const QString metadata = didlMetadata(title, url, mime, features);
+        const QString inner = setUriInner(url, metadata);
+        soapCall("SetAVTransportURI", inner, [this](bool ok, const QByteArray &body, int) {
+            if (!ok) {
+                setBusy(false);
+                setState(State::Error, upnpErrorCode(body));
+                emit castFinished(false);
+                return;
+            }
+            playTransport(3);
+        });
+    });
+}
+
+void Backend::playTransport(int retriesLeft) {
+    soapCall("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>",
+             [this, retriesLeft](bool ok, const QByteArray &body, int) {
+                 const int error = upnpErrorCode(body);
+                 if (ok || error == 701) {
+                     // 701 is how Samsung answers Play while it transitions;
+                     // the state refresh right after settles what is true.
+                     setBusy(false);
+                     m_playing = true;
+                     m_paused = false;
+                     emit playbackChanged();
+                     setState(State::Playing);
+                     emit castFinished(true);
+                     refreshState();
+                     return;
+                 }
+                 if (retriesLeft > 1) {
+                     QTimer::singleShot(1500, this, [this, retriesLeft] { playTransport(retriesLeft - 1); });
+                     return;
+                 }
+                 setBusy(false);
+                 setState(State::Error, error);
+                 emit castFinished(false);
+             });
+}
+
+void Backend::pauseToggle() {
+    if (m_busy || m_controlUrl.isEmpty() || (!m_playing && !m_paused))
+        return;
+    const QString action = m_playing ? "Pause" : "Play";
+    const QString inner = m_playing ? "<InstanceID>0</InstanceID>"
+                                    : "<InstanceID>0</InstanceID><Speed>1</Speed>";
+    setBusy(true);
+    soapCall(action, inner, [this](bool ok, const QByteArray &body, int) {
+        setBusy(false);
+        if (!ok) {
+            setState(State::Error, upnpErrorCode(body));
+            emit actionFinished(false);
+            return;
+        }
+        refreshState();
+        emit actionFinished(true);
+    });
+}
+
+void Backend::stop() {
+    if (m_busy || m_controlUrl.isEmpty()) {
+        emit actionFinished(false);
+        return;
+    }
+    setBusy(true);
+    stopTransport(2);
+}
+
+void Backend::stopTransport(int retriesLeft) {
+    // A Samsung that was told to play answers the first Stop with a pause;
+    // asking again lands on STOPPED, so a stop here may take two tries.
+    soapCall("Stop", "<InstanceID>0</InstanceID>",
+             [this, retriesLeft](bool, const QByteArray &, int) {
+                 soapCall("GetTransportInfo", "<InstanceID>0</InstanceID>",
+                          [this, retriesLeft](bool ok, const QByteArray &body, int) {
+                              const QString state = transportStateFromXml(body);
+                              if (ok && retriesLeft > 0 && state.contains("PAUSED")) {
+                                  stopTransport(retriesLeft - 1);
+                                  return;
+                              }
+                              setBusy(false);
+                              m_playing = false;
+                              m_paused = false;
+                              emit playbackChanged();
+                              setState(State::Stopped);
+                              emit actionFinished(true);
+                          });
+             });
+}
+
+void Backend::refreshState() {
+    if (m_controlUrl.isEmpty())
+        return;
+    soapCall("GetTransportInfo", "<InstanceID>0</InstanceID>",
+             [this](bool ok, const QByteArray &body, int) {
+                 if (!ok)
+                    return;
+                 const QString state = transportStateFromXml(body);
+                 if (state == "PLAYING" || state == "TRANSITIONING") {
+                     if (!m_playing || m_paused) {
+                         m_playing = true;
+                         m_paused = false;
+                         emit playbackChanged();
+                     }
+                     setState(State::Playing);
+                 } else if (state.startsWith("PAUSED")) {
+                     if (!m_paused) {
+                         m_playing = false;
+                         m_paused = true;
+                         emit playbackChanged();
+                     }
+                     setState(State::Paused);
+                 } else if (state == "STOPPED" || state == "NO_MEDIA_PRESENT") {
+                     if (m_playing || m_paused) {
+                         m_playing = false;
+                         m_paused = false;
+                         emit playbackChanged();
+                         setState(State::Stopped);
+                     }
+                 }
+                 emit actionFinished(true);
+             });
+}
