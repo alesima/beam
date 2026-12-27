@@ -35,5 +35,7 @@
   "The portal file picker failed: %1": "O seletor de arquivos do portal falhou: %1",
   "The XDG desktop portal file chooser is not available.": "O seletor de arquivos do portal XDG não está disponível.",
   "The file picker is unavailable.": "O seletor de arquivos não está disponível.",
-  "yt-dlp was not found. Install it to cast web pages.": "O yt-dlp não foi encontrado. Instale-o para transmitir páginas web."
+  "yt-dlp was not found. Install it to cast web pages.": "O yt-dlp não foi encontrado. Instale-o para transmitir páginas web.",
+  "Auto-cast new streams": "Transmitir automaticamente streams novos",
+  "Turn auto-cast on or off": "Ligar ou desligar a transmissão automática"
 }
