@@ -63,17 +63,28 @@ QString fakeHyprctl(const QString &directory) {
 }
 
 // A DLNA renderer just enough for Beam: serves a Samsung-shaped description
-// and answers AVTransport actions, keeping the transport state the test set.
+// and answers AVTransport and RenderingControl actions, keeping the state
+// the test set. seekAccepted flips Seek from success to a 716 fault, the way
+// the Samsung UN43NU7100 refuses it.
 struct FakeTv {
     QTcpServer server;
     QStringList actions;
+    QStringList requestLines;
     QString lastSetBody;
+    QString lastSeekBody;
+    QString lastVolumeBody;
+    QString lastMuteBody;
     QString transportState = "PLAYING";
     // When true, Play is accepted but the transport stays STOPPED (a TV that
     // drops every replay); transportInfoFailures makes that many
     // GetTransportInfo answers fail outright (TV closed or unreachable).
     bool stayStopped = false;
     int transportInfoFailures = 0;
+    int volume = 42;
+    bool muted = false;
+    int positionSeconds = 754;
+    int durationSeconds = 5400;
+    bool seekAccepted = true;
     QMap<QTcpSocket *, QByteArray> buffers;
 
     bool start() {
@@ -103,15 +114,30 @@ struct FakeTv {
         buffers.remove(socket);
         respond(socket, headers, request);
     }
-    static QString envelope(const QString &action, const QString &inner) {
+    static QString envelope(const QString &action, const QString &inner,
+                            const QString &service = "AVTransport") {
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
-               "<s:Body><u:" + action + "Response xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+               "<s:Body><u:" + action + "Response xmlns:u=\"urn:schemas-upnp-org:service:" + service + ":1\">"
                + inner + "</u:" + action + "Response></s:Body></s:Envelope>";
+    }
+    static QString faultBody(int code) {
+        return "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+               "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+               "<s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>"
+               "<UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>"
+               + QString::number(code)
+               + "</errorCode><errorDescription>Resource not found</errorDescription></UPnPError>"
+                 "</detail></s:Fault></s:Body></s:Envelope>";
+    }
+    static QString tagValue(const QString &xml, const QString &tag) {
+        static const QRegularExpression pattern(R"(<TAG>([^<]*)</TAG>)");
+        return QRegularExpression(QString(pattern.pattern()).replace("TAG", tag)).match(xml).captured(1);
     }
     void respond(QTcpSocket *socket, const QString &headers, const QString &request) {
         QString body;
         int status = 200;
+        requestLines << headers.section('\n', 0, 0).trimmed();
         if (headers.startsWith("GET")) {
             body = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device>"
                    "<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>"
@@ -121,14 +147,22 @@ struct FakeTv {
                    "<serviceList><service>"
                    "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
                    "<controlURL>/upnp/control/AVTransport1</controlURL>"
+                   "</service><service>"
+                   "<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>"
+                   "<controlURL>/upnp/control/RenderingControl1</controlURL>"
                    "</service></serviceList></device></root>";
         } else {
             QString action;
-            for (const char *candidate : {"SetAVTransportURI", "GetTransportInfo", "Play", "Pause", "Stop"}) {
+            for (const char *candidate :
+                 {"SetAVTransportURI", "GetTransportInfo", "GetPositionInfo", "Seek", "Play", "Pause", "Stop",
+                  "GetVolume", "SetVolume", "GetMute", "SetMute"}) {
                 if (headers.contains('#' + QString(candidate)))
                     action = candidate;
             }
             actions << action;
+            const bool rendering = action == "GetVolume" || action == "SetVolume" || action == "GetMute"
+                                   || action == "SetMute";
+            const QString service = rendering ? "RenderingControl" : "AVTransport";
             if (action == "SetAVTransportURI")
                 lastSetBody = request;
             else if (action == "Play" && !stayStopped)
@@ -137,21 +171,48 @@ struct FakeTv {
                 transportState = "PAUSED_PLAYBACK";
             else if (action == "Stop")
                 transportState = "STOPPED";
-            QString inner;
-            if (action == "GetTransportInfo") {
-                if (transportInfoFailures > 0) {
-                    --transportInfoFailures;
+            else if (action == "SetVolume") {
+                lastVolumeBody = request;
+                volume = tagValue(request, "DesiredVolume").toInt();
+            } else if (action == "SetMute") {
+                lastMuteBody = request;
+                const QString desired = tagValue(request, "DesiredMute").toLower();
+                muted = desired == "1" || desired == "true";
+            } else if (action == "Seek") {
+                lastSeekBody = request;
+                if (seekAccepted)
+                    positionSeconds = Backend::hmsToSeconds(tagValue(request, "Target"));
+                else {
                     status = 500;
-                    inner = "<errorCode>503</errorCode>";
-                } else {
-                    inner = "<CurrentTransportState>" + transportState + "</CurrentTransportState>"
-                            "<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>";
+                    body = faultBody(716);
                 }
             }
-            body = envelope(action, inner);
+            QString inner;
+            if (action == "GetTransportInfo" && transportInfoFailures > 0) {
+                --transportInfoFailures;
+                status = 500;
+                inner = "<errorCode>503</errorCode>";
+                body = envelope(action, inner, service);
+            }
+            if (status == 200) {
+                if (action == "GetTransportInfo")
+                    inner = "<CurrentTransportState>" + transportState + "</CurrentTransportState>"
+                            "<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>";
+                else if (action == "GetPositionInfo")
+                    inner = "<Track>1</Track><TrackDuration>" + Backend::secondsToHms(durationSeconds)
+                            + "</TrackDuration><TrackMetaData></TrackMetaData><TrackURI></TrackURI>"
+                              "<RelSoundPosition>00:00:00</RelSoundPosition><RelTime>"
+                            + Backend::secondsToHms(positionSeconds)
+                            + "</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime><AbsCount>NOT_IMPLEMENTED</AbsCount>";
+                else if (action == "GetVolume")
+                    inner = "<CurrentVolume>" + QString::number(volume) + "</CurrentVolume>";
+                else if (action == "GetMute")
+                    inner = QStringLiteral("<CurrentMute>%1</CurrentMute>").arg(muted ? 1 : 0);
+                body = envelope(action, inner, service);
+            }
         }
         const QByteArray payload = body.toUtf8();
-        socket->write("HTTP/1.1 " + QByteArray::number(status) + (status == 200 ? " OK" : " Error")
+        socket->write("HTTP/1.1 " + QByteArray::number(status) + (status == 200 ? " OK" : " Server Error")
                       + "\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: "
                       + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
         // Deleting the socket now would take the not-yet-flushed response
@@ -410,18 +471,56 @@ private slots:
                                "<serviceList>\n<service>\n"
                                "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\n"
                                "<controlURL>/upnp/control/AVTransport1</controlURL>\n"
+                               "</service>\n<service>\n"
+                               "<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>\n"
+                               "<controlURL>/upnp/control/RenderingControl1</controlURL>\n"
                                "</service>\n</serviceList></device></root>";
-        QString name, model, control;
-        QVERIFY(Backend::parseDescription(xml, &name, &model, &control));
+        QString name, model, control, renderingControl;
+        QVERIFY(Backend::parseDescription(xml, &name, &model, &control, &renderingControl));
         QCOMPARE(name, QString("[TV] Samsung 7 Series (43)"));
         QCOMPARE(model, QString("UN43NU7100"));
         QCOMPARE(control, QString("/upnp/control/AVTransport1"));
+        QCOMPARE(renderingControl, QString("/upnp/control/RenderingControl1"));
         QVERIFY(!Backend::parseDescription("<root><device><deviceType>urn:other</deviceType></device></root>",
                                            &name, &model, &control));
         QCOMPARE(Backend::transportStateFromXml("<x><CurrentTransportState>PAUSED_PLAYBACK</CurrentTransportState></x>"),
                  QString("PAUSED_PLAYBACK"));
         QCOMPARE(Backend::upnpErrorCode("<errorCode>716</errorCode>"), 716);
         QCOMPARE(Backend::upnpErrorCode("<ok/>"), 0);
+    }
+
+    void positionVolumeAndTimeParse() {
+        QCOMPARE(Backend::hmsToSeconds("00:12:34"), 754);
+        QCOMPARE(Backend::hmsToSeconds("1:02:03.9"), 3723);
+        QCOMPARE(Backend::hmsToSeconds("NOT_IMPLEMENTED"), -1);
+        QCOMPARE(Backend::hmsToSeconds(""), -1);
+        QCOMPARE(Backend::hmsToSeconds("12:34"), -1);
+        QCOMPARE(Backend::secondsToHms(754), QString("00:12:34"));
+        QCOMPARE(Backend::secondsToHms(0), QString("00:00:00"));
+        QCOMPARE(Backend::secondsToHms(-5), QString("00:00:00"));
+
+        int rel = -2, duration = -2;
+        QVERIFY(Backend::positionInfoFromXml(
+            "<RelTime>00:12:34</RelTime><TrackDuration>01:30:00</TrackDuration>", &rel, &duration));
+        QCOMPARE(rel, 754);
+        QCOMPARE(duration, 5400);
+        QVERIFY(Backend::positionInfoFromXml(
+            "<RelTime>00:00:07</RelTime><TrackDuration>NOT_IMPLEMENTED</TrackDuration>", &rel, &duration));
+        QCOMPARE(rel, 7);
+        QCOMPARE(duration, -1);
+
+        QCOMPARE(Backend::volumeFromXml("<CurrentVolume>42</CurrentVolume>"), 42);
+        QCOMPARE(Backend::volumeFromXml("<CurrentVolume>250</CurrentVolume>"), 100);
+        QCOMPARE(Backend::volumeFromXml("<ok/>"), -1);
+        QCOMPARE(Backend::muteFromXml("<CurrentMute>1</CurrentMute>"), 1);
+        QCOMPARE(Backend::muteFromXml("<CurrentMute>true</CurrentMute>"), 1);
+        QCOMPARE(Backend::muteFromXml("<CurrentMute>0</CurrentMute>"), 0);
+        QCOMPARE(Backend::muteFromXml("<ok/>"), -1);
+
+        const QByteArray envelope = Backend::soapEnvelope("SetVolume", "<InstanceID>0</InstanceID>",
+                                                          "RenderingControl");
+        QVERIFY(envelope.contains("service:RenderingControl:1"));
+        QVERIFY(envelope.contains("<u:SetVolume "));
     }
 
     void castPlaysPausesAndStopsOnTheTv() {
@@ -446,6 +545,85 @@ private slots:
         backend.stop();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
         QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void volumeMutePositionAndSeekOnTheTv() {
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend;
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        // A refresh settles everything (transport, position with its probe
+        // seek, then volume) before it answers, so wait for its word rather
+        // than racing the refresh the cast itself started.
+        {
+            QSignalSpy refreshed(&backend, &Backend::actionFinished);
+            backend.refreshState();
+            QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+        }
+        QVERIFY(backend.volumeAvailable());
+        QCOMPARE(backend.volume(), 42);
+        QVERIFY(!backend.muted());
+        QCOMPARE(backend.positionSeconds(), 754);
+        QCOMPARE(backend.durationSeconds(), 5400);
+        QVERIFY(backend.seekSupported());
+        QVERIFY(tv.actions.contains("Seek"));
+        QVERIFY(tv.lastSeekBody.contains("<Target>00:12:34</Target>"));
+
+        backend.setVolume(17);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.volume == 17 && backend.volume() == 17, 8000);
+        QVERIFY(tv.lastVolumeBody.contains("<DesiredVolume>17</DesiredVolume>"));
+        QVERIFY(tv.requestLines.join('\n').contains("POST /upnp/control/RenderingControl1"));
+
+        backend.setMuted(true);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.muted && backend.muted(), 8000);
+        QVERIFY(tv.lastMuteBody.contains("<DesiredMute>1</DesiredMute>"));
+        backend.setMuted(false);
+        QTRY_VERIFY_WITH_TIMEOUT(!tv.muted && !backend.muted(), 8000);
+
+        backend.seekTo(600);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.positionSeconds == 600 && backend.positionSeconds() == 600, 8000);
+        QVERIFY(tv.lastSeekBody.contains("<Unit>REL_TIME</Unit>"));
+        QVERIFY(tv.lastSeekBody.contains("<Target>00:10:00</Target>"));
+        QVERIFY(backend.seekSupported());
+    }
+
+    void seekRefusedKeepsThePositionAndDisablesDragging() {
+        // The Samsung UN43NU7100 in the issue: Seek is refused, but the
+        // position and volume must still read.
+        FakeTv tv;
+        tv.seekAccepted = false;
+        QVERIFY(tv.start());
+        Backend backend;
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        {
+            QSignalSpy refreshed(&backend, &Backend::actionFinished);
+            backend.refreshState();
+            QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+        }
+        QVERIFY(backend.volumeAvailable());
+        QVERIFY(tv.actions.contains("Seek"));
+        QVERIFY(!backend.seekSupported());
+        QCOMPARE(backend.positionSeconds(), 754);
+        QCOMPARE(backend.durationSeconds(), 5400);
+        QCOMPARE(backend.volume(), 42);
+
+        // An explicit seek is still attempted once and refused the same way.
+        {
+            QSignalSpy sought(&backend, &Backend::actionFinished);
+            backend.seekTo(600);
+            QTRY_VERIFY_WITH_TIMEOUT(sought.count() > 0, 8000);
+            QVERIFY(!sought.at(0).at(0).toBool());
+        }
+        QCOMPARE(tv.positionSeconds, 754);
+        QCOMPARE(backend.positionSeconds(), 754);
+        QVERIFY(!backend.seekSupported());
+        QVERIFY(backend.playing());
     }
 
     void castLocalFileServesItAndPlays() {
@@ -553,7 +731,14 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
         // The cast's own confirming refresh must land before the injected
         // failure, or it would be the one to consume it.
+        const int muteActions = tv.actions.count("GetMute");
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("GetTransportInfo"), 8000);
+        // The confirming refresh settles position and volume after the
+        // transport poll (GetPositionInfo, then GetVolume/GetMute) and only
+        // then clears its in-flight flag. Wait for that chain to reach its
+        // last request, or the hand-driven poll below is dropped as a
+        // duplicate of the still-running refresh and never fails.
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("GetMute") > muteActions, 8000);
         QTest::qWait(100);
         backend.setMonitoring(false);
 
@@ -1100,6 +1285,47 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_VERIFY_WITH_TIMEOUT(backend.paused(), 8000);
+
+        // The progress bar shows the fake TV's position and duration, and
+        // dragging is enabled because this TV accepted the probe seek.
+        auto *positionSlider = item(window->contentItem(), "positionSlider");
+        QVERIFY(positionSlider);
+        QTRY_VERIFY(positionSlider->property("enabled").toBool());
+        QTRY_COMPARE(positionSlider->property("value").toInt(), 754);
+        auto *positionLabel = item(window->contentItem(), "positionLabel");
+        auto *durationLabel = item(window->contentItem(), "durationLabel");
+        QVERIFY(positionLabel && durationLabel);
+        QTRY_COMPARE(positionLabel->property("text").toString(), QString("12:34"));
+        QTRY_COMPARE(durationLabel->property("text").toString(), QString("1:30:00"));
+
+        // Clicking the bar near 600 of 5400 seconds seeks there.
+        const QPointF seekPoint = positionSlider->mapToScene(
+            QPointF(positionSlider->width() * 600.0 / 5400.0, positionSlider->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, seekPoint.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(tv.positionSeconds > 400 && tv.positionSeconds < 700, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.positionSeconds() > 400 && backend.positionSeconds() < 700, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.busy(), 8000);
+
+        auto *volumeSlider = item(window->contentItem(), "volumeSlider");
+        QVERIFY(volumeSlider);
+        QTRY_VERIFY(volumeSlider->property("enabled").toBool());
+        QTRY_COMPARE(volumeSlider->property("value").toInt(), 42);
+        const QPointF volumePoint = volumeSlider->mapToScene(
+            QPointF(volumeSlider->width() * 0.17, volumeSlider->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, volumePoint.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(tv.volume >= 8 && tv.volume <= 28, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.volume() == tv.volume, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.busy(), 8000);
+
+        auto *muteButton = item(window->contentItem(), "muteButton");
+        QVERIFY(muteButton);
+        const QPointF muteCenter =
+            muteButton->mapToScene(QPointF(muteButton->width() / 2, muteButton->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, muteCenter.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(tv.muted && backend.muted(), 8000);
+        QTRY_COMPARE(muteButton->property("text").toString(), QString("Unmute"));
+        QTest::keyClick(window, Qt::Key_M);
+        QTRY_VERIFY_WITH_TIMEOUT(!tv.muted && !backend.muted(), 8000);
 
         auto *stopButton = item(window->contentItem(), "stopButton");
         QVERIFY(stopButton);

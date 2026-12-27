@@ -72,7 +72,9 @@ Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, con
     m_ssdpTimer = new QTimer(this);
     m_ssdpTimer->setSingleShot(true);
     m_poll = new QTimer(this);
-    m_poll->setInterval(4000);
+    // The progress bar reads from this poll, so two seconds keeps it moving
+    // without asking the TV often enough to matter.
+    m_poll->setInterval(2000);
     connect(m_poll, &QTimer::timeout, this, [this] { refreshState(); });
     m_watchdogTimer = new QTimer(this);
     m_watchdogTimer->setInterval(100);
@@ -258,6 +260,10 @@ void Backend::setSourceUrl(const QString &url) {
 void Backend::setDescriptionUrl(const QString &url) {
     m_descriptionUrl = url;
     m_controlUrl.clear();
+    m_renderingControlUrl.clear();
+    applyVolume(0, false);
+    applyMuted(false);
+    resetPlaybackDetails();
     m_tvFound = true;
     if (m_tvName.isEmpty())
         m_tvName = url;
@@ -486,11 +492,11 @@ QString Backend::didlMetadata(const QString &title, const QUrl &url, const QStri
            "</item></DIDL-Lite>";
 }
 
-QByteArray Backend::soapEnvelope(const QString &action, const QString &inner) {
+QByteArray Backend::soapEnvelope(const QString &action, const QString &inner, const QString &service) {
     const QString body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                          "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
                          "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
-                         "<s:Body><u:" + action + " xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+                         "<s:Body><u:" + action + " xmlns:u=\"urn:schemas-upnp-org:service:" + service + ":1\">"
                          + inner + "</u:" + action + "></s:Body></s:Envelope>";
     return body.toUtf8();
 }
@@ -600,7 +606,8 @@ QString Backend::detectStreamInProc(const QString &root) {
     return {};
 }
 
-bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control) {
+bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control,
+                               QString *renderingControl) {
     const QString type = tagText(xml, "deviceType");
     if (!type.contains("MediaRenderer"))
         return false;
@@ -608,23 +615,29 @@ bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *mo
         *name = tagText(xml, "friendlyName");
     if (model)
         *model = tagText(xml, "modelName");
-    if (control) {
-        // The AVTransport service's controlURL follows its serviceType.
+    if (renderingControl)
+        renderingControl->clear();
+    if (control || renderingControl) {
+        // Each service's controlURL follows its serviceType in its block:
+        // AVTransport plays media, RenderingControl carries volume and mute.
         static const QRegularExpression service(R"(<service>(.*?)</service>)",
                                                 QRegularExpression::DotMatchesEverythingOption);
         static const QRegularExpression typeTag(R"(<serviceType>([^<]*)</serviceType>)");
         static const QRegularExpression controlTag(R"(<controlURL>([^<]*)</controlURL>)");
-        control->clear();
+        if (control)
+            control->clear();
         const QString text = QString::fromUtf8(xml);
         auto it = service.globalMatch(text);
         while (it.hasNext()) {
             const QString block = it.next().captured(1);
-            if (typeTag.match(block).captured(1).contains("AVTransport")) {
-                *control = controlTag.match(block).captured(1);
-                break;
-            }
+            const QString serviceType = typeTag.match(block).captured(1);
+            const QString url = controlTag.match(block).captured(1);
+            if (control && control->isEmpty() && serviceType.contains("AVTransport"))
+                *control = url;
+            else if (renderingControl && renderingControl->isEmpty() && serviceType.contains("RenderingControl"))
+                *renderingControl = url;
         }
-        if (control->isEmpty())
+        if (control && control->isEmpty())
             return false;
     }
     return true;
@@ -632,6 +645,61 @@ bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *mo
 
 QString Backend::transportStateFromXml(const QByteArray &xml) {
     return tagText(xml, "CurrentTransportState");
+}
+
+int Backend::hmsToSeconds(const QString &text) {
+    // UPnP time is HHH:MM:SS[.fff]; renderers also answer NOT_IMPLEMENTED
+    // for a position or duration they cannot report, and that is -1 here.
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty() || trimmed.compare(QStringLiteral("NOT_IMPLEMENTED"), Qt::CaseInsensitive) == 0)
+        return -1;
+    const QStringList parts = trimmed.split(':');
+    if (parts.size() != 3)
+        return -1;
+    bool hoursOk = false, minutesOk = false;
+    bool secondsOk = false;
+    const int hours = parts.at(0).toInt(&hoursOk);
+    const int minutes = parts.at(1).toInt(&minutesOk);
+    const double seconds = parts.at(2).toDouble(&secondsOk);
+    if (!hoursOk || !minutesOk || !secondsOk || hours < 0 || minutes < 0 || seconds < 0)
+        return -1;
+    return hours * 3600 + minutes * 60 + static_cast<int>(seconds);
+}
+
+QString Backend::secondsToHms(int seconds) {
+    const int clamped = qMax(0, seconds);
+    return QStringLiteral("%1:%2:%3")
+        .arg(clamped / 3600, 2, 10, QChar('0'))
+        .arg((clamped % 3600) / 60, 2, 10, QChar('0'))
+        .arg(clamped % 60, 2, 10, QChar('0'));
+}
+
+bool Backend::positionInfoFromXml(const QByteArray &xml, int *relSeconds, int *durationSeconds) {
+    const int rel = hmsToSeconds(tagText(xml, "RelTime"));
+    const int duration = hmsToSeconds(tagText(xml, "TrackDuration"));
+    if (relSeconds)
+        *relSeconds = rel;
+    if (durationSeconds)
+        *durationSeconds = duration;
+    return rel >= 0 || duration >= 0;
+}
+
+int Backend::volumeFromXml(const QByteArray &xml) {
+    const QString text = tagText(xml, "CurrentVolume").trimmed();
+    if (text.isEmpty())
+        return -1;
+    bool ok = false;
+    const int volume = text.toInt(&ok);
+    return ok ? qBound(0, volume, 100) : -1;
+}
+
+int Backend::muteFromXml(const QByteArray &xml) {
+    const QString text = tagText(xml, "CurrentMute").trimmed().toLower();
+    if (text == "1" || text == "true")
+        return 1;
+    if (text == "0" || text == "false")
+        return 0;
+    return -1;
 }
 
 int Backend::upnpErrorCode(const QByteArray &xml) {
@@ -690,17 +758,22 @@ void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
     });
 }
 
-void Backend::soapCall(const QString &action, const QString &inner, ReplyCallback callback) {
-    if (m_controlUrl.isEmpty()) {
+void Backend::soapCall(const QString &action, const QString &inner, ReplyCallback callback, int timeoutMs) {
+    soapCall(QStringLiteral("AVTransport"), m_controlUrl, action, inner, std::move(callback), timeoutMs);
+}
+
+void Backend::soapCall(const QString &service, const QString &controlUrl, const QString &action,
+                       const QString &inner, ReplyCallback callback, int timeoutMs) {
+    if (controlUrl.isEmpty()) {
         callback(false, {}, 0);
         return;
     }
-    QNetworkRequest request{QUrl(m_controlUrl)};
+    QNetworkRequest request{QUrl(controlUrl)};
     request.setHeader(QNetworkRequest::ContentTypeHeader, "text/xml; charset=\"utf-8\"");
     request.setRawHeader("SOAPACTION",
-                         ("\"urn:schemas-upnp-org:service:AVTransport:1#" + action + "\"").toUtf8());
-    request.setTransferTimeout(30000);
-    QNetworkReply *reply = m_net->post(request, soapEnvelope(action, inner));
+                         ("\"urn:schemas-upnp-org:service:" + service + ":1#" + action + "\"").toUtf8());
+    request.setTransferTimeout(timeoutMs);
+    QNetworkReply *reply = m_net->post(request, soapEnvelope(action, inner, service));
     connect(reply, &QNetworkReply::finished, this, [reply, callback] {
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray body = reply->readAll();
@@ -711,13 +784,19 @@ void Backend::soapCall(const QString &action, const QString &inner, ReplyCallbac
 
 void Backend::fetchDescription(const QUrl &url, const std::function<void(bool)> &done) {
     httpGet(url, [this, url, done](bool ok, const QByteArray &body, int) {
-        QString name, model, control;
-        if (!ok || !parseDescription(body, &name, &model, &control)) {
+        QString name, model, control, renderingControl;
+        if (!ok || !parseDescription(body, &name, &model, &control, &renderingControl)) {
             done(false);
             return;
         }
         adoptDescription(url.toString(), name, model, control);
+        m_renderingControlUrl = renderingControl.isEmpty() ? QString() : url.resolved(QUrl(renderingControl)).toString();
+        applyVolume(0, false);
+        applyMuted(false);
+        resetSeekProbe();
         done(true);
+        // Learn the TV's volume now, so the controls are live before a cast.
+        fetchVolumeState([] {});
     });
 }
 
@@ -835,6 +914,10 @@ void Backend::finishScan(bool found) {
             m_controlUrl.clear();
             emit tvChanged();
         }
+        m_renderingControlUrl.clear();
+        applyVolume(0, false);
+        applyMuted(false);
+        resetPlaybackDetails();
     }
     emit scanningChanged();
     setState(State::Ready);
@@ -860,10 +943,17 @@ void Backend::probeHosts() {
                             && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
             reply->deleteLater();
             if (m_scanning && ok) {
-                QString name, model, control;
-                if (parseDescription(body, &name, &model, &control)) {
-                    adoptDescription("http://" + host + ":9197/dmr", name, model, control);
+                QString name, model, control, renderingControl;
+                if (parseDescription(body, &name, &model, &control, &renderingControl)) {
+                    const QString descUrl = "http://" + host + ":9197/dmr";
+                    adoptDescription(descUrl, name, model, control);
+                    m_renderingControlUrl =
+                        renderingControl.isEmpty() ? QString() : QUrl(descUrl).resolved(QUrl(renderingControl)).toString();
+                    applyVolume(0, false);
+                    applyMuted(false);
+                    resetSeekProbe();
                     finishScan(true);
+                    fetchVolumeState([] {});
                     return;
                 }
             }
@@ -1186,6 +1276,8 @@ void Backend::playTransport(int retriesLeft) {
                      m_playing = true;
                      m_paused = false;
                      emit playbackChanged();
+                     // A new playback earns a fresh seek probe.
+                     resetPlaybackDetails();
                      setState(State::Playing);
                      emit castFinished(true);
                      refreshState();
@@ -1275,15 +1367,224 @@ void Backend::stopTransport(int retriesLeft) {
                               m_watchdogAttempts = 0;
                               setReconnecting(false);
                               emit playbackChanged();
+                              resetPlaybackDetails();
                               setState(State::Stopped);
                               emit actionFinished(true);
                           });
              });
 }
 
+void Backend::applyVolume(int volume, bool available) {
+    const int clamped = qBound(0, volume, 100);
+    const bool changed = clamped != m_volume || available != m_volumeAvailable;
+    m_volume = clamped;
+    setVolumeAvailable(available);
+    if (changed)
+        emit volumeChanged();
+}
+
+void Backend::setVolumeAvailable(bool available) {
+    if (m_volumeAvailable == available)
+        return;
+    m_volumeAvailable = available;
+    emit volumeAvailableChanged();
+}
+
+void Backend::applyMuted(bool muted) {
+    if (m_muted == muted)
+        return;
+    m_muted = muted;
+    emit mutedChanged();
+}
+
+void Backend::applyPosition(int relSeconds, int durationSeconds) {
+    const int rel = qMax(0, relSeconds);
+    const int duration = qMax(0, durationSeconds);
+    if (rel == m_positionSeconds && duration == m_durationSeconds)
+        return;
+    m_positionSeconds = rel;
+    m_durationSeconds = duration;
+    emit positionChanged();
+}
+
+void Backend::setSeekState(SeekState seekState) {
+    const bool was = seekSupported();
+    m_seekState = seekState;
+    if (seekSupported() != was)
+        emit seekSupportedChanged();
+}
+
+void Backend::resetSeekProbe() {
+    m_seekProbeAttempts = 0;
+    setSeekState(SeekState::Unknown);
+}
+
+void Backend::resetPlaybackDetails() {
+    applyPosition(0, 0);
+    resetSeekProbe();
+}
+
+void Backend::setVolume(int volume) {
+    if (m_busy || m_renderingControlUrl.isEmpty()) {
+        emit actionFinished(false);
+        return;
+    }
+    const int clamped = qBound(0, volume, 100);
+    setBusy(true);
+    soapCall(QStringLiteral("RenderingControl"), m_renderingControlUrl, QStringLiteral("SetVolume"),
+             "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>" + QString::number(clamped)
+                 + "</DesiredVolume>",
+             [this, clamped](bool ok, const QByteArray &, int) {
+                 setBusy(false);
+                 if (ok) {
+                     applyVolume(clamped, true);
+                     emit actionFinished(true);
+                 } else {
+                     // Re-emit so a slider the user just dragged snaps back
+                     // to the volume the TV actually has.
+                     emit volumeChanged();
+                     emit actionFinished(false);
+                 }
+             });
+}
+
+void Backend::setMuted(bool muted) {
+    if (m_busy || m_renderingControlUrl.isEmpty()) {
+        emit actionFinished(false);
+        return;
+    }
+    setBusy(true);
+    soapCall(QStringLiteral("RenderingControl"), m_renderingControlUrl, QStringLiteral("SetMute"),
+             "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>"
+                 + (muted ? QStringLiteral("1") : QStringLiteral("0")) + "</DesiredMute>",
+             [this, muted](bool ok, const QByteArray &, int) {
+                 setBusy(false);
+                 if (ok) {
+                     setVolumeAvailable(true);
+                     applyMuted(muted);
+                     emit actionFinished(true);
+                 } else {
+                     emit mutedChanged();
+                     emit actionFinished(false);
+                 }
+             });
+}
+
+void Backend::seekTo(int seconds) {
+    if (m_busy || m_controlUrl.isEmpty()) {
+        emit actionFinished(false);
+        return;
+    }
+    seekInternal(seconds, false, [this](bool ok) { emit actionFinished(ok); });
+}
+
+void Backend::seekInternal(int seconds, bool probe, const std::function<void(bool)> &done) {
+    if (m_controlUrl.isEmpty()) {
+        done(false);
+        return;
+    }
+    int clamped = qMax(0, seconds);
+    if (m_durationSeconds > 0)
+        clamped = qMin(clamped, m_durationSeconds);
+    if (probe) {
+        ++m_seekProbeAttempts;
+        setSeekState(SeekState::Probing);
+    } else {
+        setBusy(true);
+    }
+    const QString inner = "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>" + secondsToHms(clamped)
+                          + "</Target>";
+    soapCall(QStringLiteral("Seek"), inner,
+             [this, clamped, probe, done](bool ok, const QByteArray &body, int) {
+                 if (!probe)
+                     setBusy(false);
+                 if (ok) {
+                     setSeekState(SeekState::Supported);
+                     applyPosition(clamped, m_durationSeconds);
+                 } else {
+                     // A refusal settles it: the Samsung UN43NU7100 answers
+                     // Seek with an error, and from here the progress bar
+                     // shows the position without ever offering a drag. A
+                     // 701 (transitioning) probe is retried on the next poll.
+                     const int error = upnpErrorCode(body);
+                     if (probe && error == 701 && m_seekProbeAttempts < 3)
+                         setSeekState(SeekState::Unknown);
+                     else
+                         setSeekState(SeekState::Unsupported);
+                     emit positionChanged();
+                 }
+                 done(ok);
+             },
+             10000);
+}
+
+void Backend::fetchPositionInfo(const std::function<void()> &done) {
+    if (m_controlUrl.isEmpty()) {
+        done();
+        return;
+    }
+    soapCall(QStringLiteral("AVTransport"), m_controlUrl, QStringLiteral("GetPositionInfo"),
+             QStringLiteral("<InstanceID>0</InstanceID>"),
+             [this, done](bool ok, const QByteArray &body, int) {
+                 if (ok) {
+                     int rel = -1, duration = -1;
+                     if (positionInfoFromXml(body, &rel, &duration))
+                         applyPosition(rel >= 0 ? rel : m_positionSeconds, duration >= 0 ? duration : 0);
+                 }
+                 // Learn whether this renderer seeks by seeking to where it
+                 // already is: harmless when it accepts, and the error is
+                 // the only way a refusing TV says so before anyone drags.
+                 // Probing while paused or playing only; a live stream with
+                 // no duration has nothing to drag to.
+                 if (m_seekState == SeekState::Unknown && m_durationSeconds > 0 && (m_playing || m_paused)) {
+                     seekInternal(m_positionSeconds, true, [done](bool) { done(); });
+                     return;
+                 }
+                 done();
+             },
+             5000);
+}
+
+void Backend::fetchVolumeState(const std::function<void()> &done) {
+    if (m_renderingControlUrl.isEmpty()) {
+        done();
+        return;
+    }
+    soapCall(QStringLiteral("RenderingControl"), m_renderingControlUrl, QStringLiteral("GetVolume"),
+             QStringLiteral("<InstanceID>0</InstanceID><Channel>Master</Channel>"),
+             [this, done](bool ok, const QByteArray &body, int) {
+                 const int volume = ok ? volumeFromXml(body) : -1;
+                 const bool volumeOk = volume >= 0;
+                 if (volumeOk)
+                     applyVolume(volume, true);
+                 soapCall(QStringLiteral("RenderingControl"), m_renderingControlUrl, QStringLiteral("GetMute"),
+                          QStringLiteral("<InstanceID>0</InstanceID><Channel>Master</Channel>"),
+                          [this, done, volumeOk](bool muteOkReply, const QByteArray &muteBody, int) {
+                              const int mute = muteOkReply ? muteFromXml(muteBody) : -1;
+                              if (mute >= 0) {
+                                  setVolumeAvailable(true);
+                                  applyMuted(mute == 1);
+                              } else if (volumeOk) {
+                                  setVolumeAvailable(true);
+                              }
+                              done();
+                          },
+                          5000);
+             },
+             5000);
+}
+
 void Backend::refreshState() {
     if (m_controlUrl.isEmpty())
         return;
+    if (m_refreshInFlight) {
+        // A poll landing mid-refresh used to be dropped; with position and
+        // volume chained onto the refresh it would also drop the watchdog's
+        // one manual poll. Queue it instead so it runs right after.
+        m_refreshPending = true;
+        return;
+    }
+    m_refreshInFlight = true;
     soapCall("GetTransportInfo", "<InstanceID>0</InstanceID>",
              [this](bool ok, const QByteArray &body, int) {
                  const bool watchdogArmed = m_sessionActive && !m_manualStop && !m_busy
@@ -1296,6 +1597,11 @@ void Backend::refreshState() {
                          m_paused = false;
                          emit playbackChanged();
                          scheduleReconnect();
+                     }
+                     m_refreshInFlight = false;
+                     if (m_refreshPending) {
+                         m_refreshPending = false;
+                         refreshState();
                      }
                      return;
                  }
@@ -1328,12 +1634,24 @@ void Backend::refreshState() {
                          m_playing = false;
                          m_paused = false;
                          emit playbackChanged();
+                         resetPlaybackDetails();
                          if (watchdogArmed)
                              scheduleReconnect();
                          else
                              setState(State::Stopped);
                      }
                  }
-                 emit actionFinished(true);
+                 // Position and volume ride along with the transport poll, so
+                 // one refresh settles everything the window and CLI report.
+                 fetchPositionInfo([this] {
+                     fetchVolumeState([this] {
+                         m_refreshInFlight = false;
+                         emit actionFinished(true);
+                         if (m_refreshPending) {
+                             m_refreshPending = false;
+                             refreshState();
+                         }
+                     });
+                 });
              });
 }

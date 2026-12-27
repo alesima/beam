@@ -7,9 +7,10 @@
 Beam is a small desktop app for one job: take the stream playing on this
 machine and play it on the TV — no Chromecast dongle, no HDMI cable across
 the room. It finds DLNA TVs on your LAN, detects the Stremio stream VLC is
-playing, and drives the TV's player (play, pause, resume, stop) from a
-keyboard-first window that follows your theme and language. The same work is
-available from the `beam` command line.
+playing, and drives the TV's player (play, pause, resume, stop, volume, mute,
+and seek where the TV allows it) from a keyboard-first window that follows
+your theme and language. The same work is available from the `beam` command
+line.
 
 ## Why
 
@@ -83,14 +84,13 @@ different stream in that case.
 1. Play something in Stremio and open it in an external player (VLC).
 2. Open Beam. It selects a TV it already knows, when there is one, and
    detects the stream on start.
-3. Press **Cast** (or `Space`). Pause/resume and stop follow from there.
-   To cast something from last time instead, press **Cast** beside it under
-   **Recent**.
-
-Beam keeps following the player while it is open: pick the next episode in
-VLC and the source here changes with it. Tick **Auto-cast new streams** (or
-press `A`) and each new stream is cast to the TV as soon as the player
-switches to it.
+3. Press **Cast** (or `Space`). Pause/resume and stop follow from there,
+   along with the TV's volume and mute, and a progress bar showing the
+   current position and duration while it plays. Dragging the bar seeks —
+   but only on TVs that accept Seek: Beam checks once per playback, and a
+   TV that refuses (the Samsung UN43NU7100 does) still shows the position
+   with dragging disabled. To cast something from last time instead, press
+   **Cast** beside it under **Recent**.
 
 ### Command line
 
@@ -103,7 +103,10 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `beam cast <url>` | Play a URL on the TV (detects the stream when omitted) |
 | `beam pause` | Pause or resume playback |
 | `beam stop` | Stop playback |
-| `beam status` | Report the TV's playback state |
+| `beam status` | Report the TV's playback state, position, duration and volume |
+| `beam volume <0-100>` | Set the TV's volume |
+| `beam mute` / `beam unmute` | Mute or unmute the TV |
+| `beam seek <seconds\|HH:MM:SS>` | Seek to a position (fails on TVs that refuse Seek) |
 
 `--tv <description-url>` skips the scan when you already know the TV, e.g.
 `beam status --tv http://192.168.1.11:9197/dmr`.
@@ -115,6 +118,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `Space` | Cast, or pause and resume |
 | `Ctrl+D` | Detect the Stremio stream |
 | `Ctrl+R` | Scan for TVs |
+| `M` | Mute or unmute |
 | `A` | Turn auto-cast on or off |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
@@ -138,6 +142,12 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   in an external player (Stremio's internal player exposes its URL neither
   over MPRIS nor in the process list). Open it externally; Beam picks it up
   as the player reports it, or press **Detect from Stremio**.
+- **The progress bar shows the position but won't drag.** That TV refuses
+  Seek — the Samsung UN43NU7100 does. Beam probes Seek once per playback
+  (by seeking to the current position) and disables dragging when the TV
+  answers with an error; use the TV's own controls to move in the stream.
+  The volume slider likewise stays disabled on a TV with no
+  RenderingControl service in its description.
 - **A saved TV shows as unavailable.** It did not answer at its saved
   address or its mDNS name. Turn it on, confirm it is on the same network,
   and press **Scan**; a TV found again at a new address updates its saved

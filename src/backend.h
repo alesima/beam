@@ -42,6 +42,12 @@ class Backend : public QObject {
     Q_PROPERTY(bool playing READ playing NOTIFY playbackChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackChanged)
     Q_PROPERTY(bool reconnecting READ reconnecting NOTIFY reconnectingChanged)
+    Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
+    Q_PROPERTY(bool muted READ muted NOTIFY mutedChanged)
+    Q_PROPERTY(bool volumeAvailable READ volumeAvailable NOTIFY volumeAvailableChanged)
+    Q_PROPERTY(int positionSeconds READ positionSeconds NOTIFY positionChanged)
+    Q_PROPERTY(int durationSeconds READ durationSeconds NOTIFY positionChanged)
+    Q_PROPERTY(bool seekSupported READ seekSupported NOTIFY seekSupportedChanged)
     Q_PROPERTY(bool autoCast READ autoCast WRITE setAutoCast NOTIFY autoCastChanged)
     Q_PROPERTY(QVariantList knownTvs READ knownTvs NOTIFY historyChanged)
     Q_PROPERTY(QVariantList recentSources READ recentSources NOTIFY historyChanged)
@@ -81,6 +87,17 @@ public:
     // Test seam: shrink the watchdog's retry window so a test need not wait
     // out production backoff (3 tries, 3 s doubling) against the fake TV.
     void setWatchdogForTest(int maxAttempts, int baseDelayMs);
+    int volume() const { return m_volume; }
+    bool muted() const { return m_muted; }
+    // True once the renderer's RenderingControl has answered at least once;
+    // a TV with no such service keeps the volume controls disabled.
+    bool volumeAvailable() const { return m_volumeAvailable; }
+    int positionSeconds() const { return m_positionSeconds; }
+    int durationSeconds() const { return m_durationSeconds; }
+    // True only after the renderer accepted a Seek (the probe seek to the
+    // current position counts), so a TV that refuses Seek — the Samsung
+    // UN43NU7100 does — shows the position but never offers dragging.
+    bool seekSupported() const { return m_seekState == SeekState::Supported; }
     // Cast each new stream the player switches to, without being asked.
     // Off by default: following the player only fills the field.
     bool autoCast() const { return m_autoCast; }
@@ -107,6 +124,10 @@ public:
     Q_INVOKABLE void cast();
     Q_INVOKABLE void pauseToggle();
     Q_INVOKABLE void stop();
+    Q_INVOKABLE void setVolume(int volume);
+    Q_INVOKABLE void setMuted(bool muted);
+    Q_INVOKABLE void toggleMute() { setMuted(!m_muted); }
+    Q_INVOKABLE void seekTo(int seconds);
     Q_INVOKABLE void setMonitoring(bool active);
     Q_INVOKABLE void refreshState();
     Q_INVOKABLE void selectKnownTv(int index);
@@ -120,7 +141,8 @@ public:
     static QString didlMetadata(const QString &title, const QUrl &url);
     static QString didlMetadata(const QString &title, const QUrl &url, const QString &mimeOverride,
                                 const QString &features);
-    static QByteArray soapEnvelope(const QString &action, const QString &inner);
+    static QByteArray soapEnvelope(const QString &action, const QString &inner,
+                                   const QString &service = QStringLiteral("AVTransport"));
     static QString setUriInner(const QUrl &url, const QString &metadata);
     static QString rewriteLocalhost(const QUrl &url, const QString &lanIp);
     static QString streamUrlFromArgs(const QStringList &args);
@@ -128,8 +150,14 @@ public:
     static QString localMediaFromArgs(const QStringList &args);
     static QStringList ytDlpArgs(const QString &url);
     static QString detectStreamInProc(const QString &root);
-    static bool parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control);
+    static bool parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control,
+                                 QString *renderingControl = nullptr);
     static QString transportStateFromXml(const QByteArray &xml);
+    static int hmsToSeconds(const QString &text);
+    static QString secondsToHms(int seconds);
+    static bool positionInfoFromXml(const QByteArray &xml, int *relSeconds, int *durationSeconds);
+    static int volumeFromXml(const QByteArray &xml);
+    static int muteFromXml(const QByteArray &xml);
     static int upnpErrorCode(const QByteArray &xml);
     static QString lanIpv4();
 
@@ -142,6 +170,11 @@ signals:
     void statusChanged();
     void playbackChanged();
     void reconnectingChanged();
+    void volumeChanged();
+    void mutedChanged();
+    void volumeAvailableChanged();
+    void positionChanged();
+    void seekSupportedChanged();
     void historyChanged();
     void scanFinished(bool found);
     void castFinished(bool ok);
@@ -150,13 +183,28 @@ signals:
 
 private:
     enum class State { Idle, Scanning, Ready, Working, Playing, Paused, Stopped, Reconnecting, Error };
+    // Seek support is learned, not assumed: unknown until a probe seek to the
+    // current position (or a user seek) settles it for this playback.
+    enum class SeekState { Unknown, Probing, Supported, Unsupported };
 
     using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
     Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, const QString &historyPath);
     void setBusy(bool busy);
     void setState(State state, int errorCode = 0);
     void refreshStatus();
-    void soapCall(const QString &action, const QString &inner, ReplyCallback callback);
+    void soapCall(const QString &action, const QString &inner, ReplyCallback callback, int timeoutMs = 30000);
+    void soapCall(const QString &service, const QString &controlUrl, const QString &action, const QString &inner,
+                  ReplyCallback callback, int timeoutMs = 30000);
+    void applyVolume(int volume, bool available);
+    void setVolumeAvailable(bool available);
+    void applyMuted(bool muted);
+    void applyPosition(int relSeconds, int durationSeconds);
+    void setSeekState(SeekState seekState);
+    void resetSeekProbe();
+    void resetPlaybackDetails();
+    void fetchPositionInfo(const std::function<void()> &done);
+    void fetchVolumeState(const std::function<void()> &done);
+    void seekInternal(int seconds, bool probe, const std::function<void(bool)> &done);
     void httpGet(const QUrl &url, ReplyCallback callback);
     void finishScan(bool found);
     void probeHosts();
@@ -210,6 +258,16 @@ private:
     QString m_tvModel;
     QString m_descriptionUrl;
     QString m_controlUrl;
+    QString m_renderingControlUrl;
+    int m_volume = 0;
+    bool m_muted = false;
+    bool m_volumeAvailable = false;
+    int m_positionSeconds = 0;
+    int m_durationSeconds = 0;
+    SeekState m_seekState = SeekState::Unknown;
+    int m_seekProbeAttempts = 0;
+    bool m_refreshInFlight = false;
+    bool m_refreshPending = false;
     QString m_sourceUrl;
     QString m_sourceLabel;
     bool m_streamDetected = false;
