@@ -107,8 +107,21 @@ int runCli(Backend &backend, const QStringList &args) {
             });
             return waitUntil([&] { return done; }, timeoutMs) && found;
         }
+        if (!backend.tvDescriptionUrl().isEmpty() && backend.selectedTvIndex() >= 0) {
+            // A saved TV answers at its known address in one request; only
+            // a miss pays for a scan.
+            bool done = false;
+            bool found = false;
+            backend.fetchDescription(QUrl(backend.tvDescriptionUrl()), [&](bool ok) {
+                found = ok;
+                done = true;
+            });
+            if (waitUntil([&] { return done; }, timeoutMs) && found)
+                return true;
+        }
+        bool scanned = false;
         backend.scan();
-        return waitUntil([&] { return !backend.scanning(); }, timeoutMs) && backend.tvFound();
+        return waitSignal(&Backend::scanFinished, timeoutMs, &scanned) && scanned;
     };
     auto refresh = [&]() -> bool {
         bool ok = false;
@@ -134,10 +147,15 @@ int runCli(Backend &backend, const QStringList &args) {
     };
 
     if (command == "check") {
+        bool scanned = false;
         backend.scan();
-        const bool found = waitUntil([&] { return !backend.scanning(); }, timeoutMs) && backend.tvFound();
+        // A saved TV stays selected after a missed scan, so the scan's own
+        // verdict, not tvFound, says whether anything answered just now.
+        const bool found = waitSignal(&Backend::scanFinished, timeoutMs, &scanned) && scanned;
         if (json) {
-            printJson({{"found", found}, {"tv", backend.tvName()}, {"model", backend.tvModel()}});
+            printJson({{"found", found},
+                       {"tv", found ? backend.tvName() : QString()},
+                       {"model", found ? backend.tvModel() : QString()}});
         } else if (found) {
             std::printf("Found: %s (%s)\n", qPrintable(backend.tvName()), qPrintable(backend.tvModel()));
         } else {

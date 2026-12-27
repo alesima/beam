@@ -35,5 +35,10 @@
   "The portal file picker failed: %1": "Portalfilvælgeren mislykkedes: %1",
   "The XDG desktop portal file chooser is not available.": "XDG-desktopportalens filvælger er ikke tilgængelig.",
   "The file picker is unavailable.": "Filvælgeren er ikke tilgængelig.",
-  "yt-dlp was not found. Install it to cast web pages.": "yt-dlp blev ikke fundet. Installer det for at sende websider."
+  "yt-dlp was not found. Install it to cast web pages.": "yt-dlp blev ikke fundet. Installer det for at sende websider.",
+  "%1 is unavailable.": "%1 er ikke tilgængelig.",
+  "Recent": "Seneste",
+  "Clear": "Ryd",
+  "Unavailable": "Ikke tilgængelig",
+  "That source is no longer available.": "Den kilde er ikke længere tilgængelig."
 }
