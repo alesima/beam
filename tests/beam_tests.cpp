@@ -24,6 +24,7 @@
 #include "dbusmpriswatcher.h"
 #include "fileserver.h"
 #include "mpriswatcher.h"
+#include "history.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -410,9 +411,10 @@ private slots:
     }
 
     void castPlaysPausesAndStopsOnTheTv() {
+        QTemporaryDir historyDir;
         FakeTv tv;
         QVERIFY(tv.start());
-        Backend backend;
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), historyDir.filePath("history.json"));
         backend.setDescriptionUrl(tv.descriptionUrl());
         QVERIFY(backend.tvFound());
         backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
@@ -438,12 +440,15 @@ private slots:
         QVERIFY(write(movie, "fake-movie-bytes"));
         FakeTv tv;
         QVERIFY(tv.start());
-        Backend backend;
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
         backend.setDescriptionUrl(tv.descriptionUrl());
         backend.setSourceUrl("file://" + movie);
         backend.cast();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        QCOMPARE(backend.recentSources().size(), 1);
+        QCOMPARE(backend.recentSources().first().toMap().value("kind").toString(), QString("file"));
+        QCOMPARE(backend.recentSources().first().toMap().value("url").toString(), movie);
         QVERIFY(tv.lastSetBody.contains("/file"));
         QVERIFY(!tv.lastSetBody.contains("file://"));
         backend.stop();
@@ -516,8 +521,9 @@ private slots:
     }
 
     void autoCastWithoutATvOnlyFillsTheField() {
+        QTemporaryDir dir;
         FakeMprisWatcher watcher;
-        Backend backend(nullptr, &watcher);
+        Backend backend(nullptr, &watcher, dir.filePath("history.json"));
         backend.setAutoCast(true);
 
         watcher.play("http://127.0.0.1:11470/a/0?");
@@ -586,6 +592,150 @@ private slots:
 
         bus.unregisterObject("/org/mpris/MediaPlayer2");
         bus.unregisterService(service);
+    }
+
+    void historyRoundTripsAndPreselectsTv() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString stream = "http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?";
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            QVERIFY(!backend.tvFound());
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            backend.stop();
+            QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+            QCOMPARE(backend.knownTvs().size(), 1);
+            QCOMPARE(backend.knownTvs().first().toMap().value("name").toString(),
+                     QString("[TV] Samsung 7 Series (43)"));
+            QCOMPARE(backend.recentSources().size(), 1);
+            QCOMPARE(backend.recentSources().first().toMap().value("url").toString(), stream);
+            QVERIFY(backend.recentSources().first().toMap().value("available").toBool());
+        }
+        // The atomic save leaves the history file itself and no temp files.
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files), QStringList{"history.json"});
+        const QJsonObject saved = readCatalog(path);
+        QCOMPARE(saved.value("tvs").toArray().size(), 1);
+        QCOMPARE(saved.value("sources").toArray().size(), 1);
+        {
+            Backend reloaded(nullptr, static_cast<QObject *>(nullptr), path);
+            QVERIFY(reloaded.tvFound());
+            QCOMPARE(reloaded.tvName(), QString("[TV] Samsung 7 Series (43)"));
+            QCOMPARE(reloaded.selectedTvIndex(), 0);
+            QCOMPARE(reloaded.tvDescriptionUrl(), tv.descriptionUrl());
+            QCOMPARE(reloaded.recentSources().size(), 1);
+            QCOMPARE(reloaded.recentSources().first().toMap().value("url").toString(), stream);
+        }
+    }
+
+    void unavailableTvAndSourceStayListed() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        QVERIFY(write(path, "{\"tvs\":[{\"name\":\"Gone TV\",\"model\":\"UN00\","
+                            "\"descriptionUrl\":\"http://127.0.0.1:1/dmr\",\"mdnsHost\":\"\"}],"
+                            "\"sources\":[{\"url\":\"/no/such/movie.mp4\",\"label\":\"movie.mp4\",\"kind\":\"file\"},"
+                            "{\"url\":\"http://example.com/movie.mp4\",\"label\":\"movie.mp4\",\"kind\":\"url\"}]}"));
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+        // The saved TV is preselected before any network check happens.
+        QVERIFY(backend.tvFound());
+        QCOMPARE(backend.tvName(), QString("Gone TV"));
+        QCOMPARE(backend.knownTvs().size(), 1);
+        QCOMPARE(backend.recentSources().size(), 2);
+        QVERIFY(!backend.recentSources().at(0).toMap().value("available").toBool());
+        QVERIFY(backend.recentSources().at(1).toMap().value("available").toBool());
+
+        backend.selectKnownTv(0);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.selectedTvUnavailable(), 8000);
+        QVERIFY(backend.knownTvs().first().toMap().value("unavailable").toBool());
+        QCOMPARE(backend.knownTvs().size(), 1);
+        QCOMPARE(backend.tvName(), QString("Gone TV"));
+        QCOMPARE(backend.statusText(), QString("Gone TV is unavailable."));
+
+        backend.castRecent(0);
+        QCOMPARE(backend.statusText(), QString("That source is no longer available."));
+        QCOMPARE(backend.recentSources().size(), 2);
+    }
+
+    void savedTvUpdatesWhenFoundAtNewAddress() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        QVERIFY(write(path, "{\"tvs\":[{\"name\":\"[TV] Samsung 7 Series (43)\",\"model\":\"UN43NU7100\","
+                            "\"descriptionUrl\":\"http://127.0.0.1:1/dmr\",\"mdnsHost\":\"tidied-up.local\"}],"
+                            "\"sources\":[]}"));
+        FakeTv tv;
+        QVERIFY(tv.start());
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            QCOMPARE(backend.tvDescriptionUrl(), QString("http://127.0.0.1:1/dmr"));
+            bool done = false;
+            bool found = false;
+            backend.fetchDescription(QUrl(tv.descriptionUrl()), [&](bool ok) {
+                found = ok;
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QVERIFY(found);
+            // Same TV at a new address: one entry, updated, not a duplicate.
+            QCOMPARE(backend.knownTvs().size(), 1);
+            QCOMPARE(backend.knownTvs().first().toMap().value("descriptionUrl").toString(), tv.descriptionUrl());
+            QVERIFY(backend.knownTvs().first().toMap().value("available").toBool());
+            QCOMPARE(backend.selectedTvIndex(), 0);
+        }
+        Backend reloaded(nullptr, static_cast<QObject *>(nullptr), path);
+        QCOMPARE(reloaded.knownTvs().size(), 1);
+        QCOMPARE(reloaded.tvDescriptionUrl(), tv.descriptionUrl());
+    }
+
+    void historyCapsDedupesAndClearsRecents() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        History history(path);
+        for (int i = 0; i < 12; ++i)
+            history.addSource({QString("http://example.com/%1.mp4").arg(i), QString("%1.mp4").arg(i), "url"});
+        QCOMPARE(history.sources().size(), History::kLimit);
+        QCOMPARE(history.sources().first().url, QString("http://example.com/11.mp4"));
+        QCOMPARE(history.sources().last().url, QString("http://example.com/2.mp4"));
+
+        history.addSource({"http://example.com/5.mp4", "5.mp4", "url"});
+        QCOMPARE(history.sources().size(), History::kLimit);
+        QCOMPARE(history.sources().first().url, QString("http://example.com/5.mp4"));
+        int copies = 0;
+        for (const History::RecentSource &source : history.sources())
+            copies += source.url == "http://example.com/5.mp4";
+        QCOMPARE(copies, 1);
+
+        history.clearSources();
+        QCOMPARE(history.sources().size(), 0);
+        History reloaded(path);
+        QCOMPARE(reloaded.sources().size(), 0);
+
+        // A corrupt history file reads as empty instead of breaking startup.
+        QVERIFY(write(path, "not json"));
+        History corrupt(path);
+        QVERIFY(corrupt.tvs().isEmpty());
+        QVERIFY(corrupt.sources().isEmpty());
+    }
+
+    void mdnsHostComesFromNameOrUrl() {
+        QCOMPARE(History::mdnsHostFor("[TV] Samsung 7 Series (43)", "http://192.168.1.11:9197/dmr"),
+                 QString("tv-samsung-7-series-43.local"));
+        QCOMPARE(History::mdnsHostFor("Whatever", "http://samsungtv.local:9197/dmr"),
+                 QString("samsungtv.local"));
+        QCOMPARE(History::mdnsHostFor("", "http://192.168.1.11:9197/dmr"), QString());
+
+        // A hostname-derived mDNS hint survives the TV moving to an IP URL.
+        QTemporaryDir dir;
+        History history(dir.filePath("history.json"));
+        history.upsertTv({"TV One", "M1", "http://tvone.local:9197/dmr", "tvone.local"});
+        history.upsertTv({"TV One", "M1", "http://192.168.1.20:9197/dmr",
+                          History::mdnsHostFor("TV One", "http://192.168.1.20:9197/dmr")});
+        QCOMPARE(history.tvs().size(), 1);
+        QCOMPARE(history.tvs().first().descriptionUrl, QString("http://192.168.1.20:9197/dmr"));
+        QCOMPARE(history.tvs().first().mdnsHost, QString("tvone.local"));
     }
 
     void themeFallsBack() {
@@ -783,7 +933,7 @@ private slots:
         Theme theme(dir.path());
         FakeTv tv;
         QVERIFY(tv.start());
-        Backend backend;
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
         backend.setDescriptionUrl(tv.descriptionUrl());
         backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
 
@@ -835,6 +985,31 @@ private slots:
             autoCastToggle->mapToScene(QPointF(autoCastToggle->width() / 2, autoCastToggle->height() / 2));
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, toggleCenter.toPoint());
         QVERIFY(!backend.autoCast());
+        // The cast was remembered: the saved TV is in the selector, and the
+        // recent entry recasts with one click on its Cast button.
+        QTRY_VERIFY_WITH_TIMEOUT(backend.recentSources().size() == 1, 8000);
+        auto *tvCombo = item(window->contentItem(), "tvCombo");
+        QVERIFY(tvCombo);
+        QCOMPARE(tvCombo->property("count").toInt(), 1);
+        QCOMPARE(tvCombo->property("currentIndex").toInt(), 0);
+        auto *recentCastButton = item(window->contentItem(), "recentCastButton");
+        QVERIFY(recentCastButton);
+        const int plays = tv.actions.count("Play");
+        const QPointF recentCenter = recentCastButton->mapToScene(
+            QPointF(recentCastButton->width() / 2, recentCastButton->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, recentCenter.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("Play") > plays, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+
+        // Clear empties the recents without touching the saved TV.
+        auto *clearButton = item(window->contentItem(), "clearRecentsButton");
+        QVERIFY(clearButton);
+        const QPointF clearCenter = clearButton->mapToScene(QPointF(clearButton->width() / 2, clearButton->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clearCenter.toPoint());
+        QTRY_VERIFY(backend.recentSources().isEmpty());
+        QCOMPARE(backend.knownTvs().size(), 1);
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

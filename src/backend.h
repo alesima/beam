@@ -1,11 +1,15 @@
 #pragma once
 
 #include <QByteArray>
+#include <QMap>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
+#include <QVariantList>
 #include <functional>
+
+#include "history.h"
 
 class FilePicker;
 class FileServer;
@@ -38,12 +42,19 @@ class Backend : public QObject {
     Q_PROPERTY(bool playing READ playing NOTIFY playbackChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackChanged)
     Q_PROPERTY(bool autoCast READ autoCast WRITE setAutoCast NOTIFY autoCastChanged)
+    Q_PROPERTY(QVariantList knownTvs READ knownTvs NOTIFY historyChanged)
+    Q_PROPERTY(QVariantList recentSources READ recentSources NOTIFY historyChanged)
+    Q_PROPERTY(int selectedTvIndex READ selectedTvIndex NOTIFY historyChanged)
+    Q_PROPERTY(bool selectedTvUnavailable READ selectedTvUnavailable NOTIFY historyChanged)
 
 public:
-    // The watcher is the MPRIS follower the player streams arrive through;
-    // without one, Beam follows VLC/mpv over D-Bus itself. Tests inject a
-    // fake watcher (and a fake picker) so neither needs real devices.
-    explicit Backend(FilePicker *picker = nullptr, MprisWatcher *watcher = nullptr, QObject *parent = nullptr);
+    // The history path defaults to the app data location; tests pass a temp
+    // file so they never read or write the user's real history. The watcher
+    // is the MPRIS follower the player streams arrive through; without one,
+    // Beam follows VLC/mpv over D-Bus itself. Tests inject fakes for both.
+    explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr, const QString &historyPath = {});
+    Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent = nullptr);
+    Backend(FilePicker *picker, MprisWatcher *watcher, const QString &historyPath);
 
     // Called by main() for the GUI only; tests and the CLI drive the actions
     // directly, so constructing a Backend never touches the network.
@@ -68,6 +79,11 @@ public:
     // Off by default: following the player only fills the field.
     bool autoCast() const { return m_autoCast; }
     void setAutoCast(bool on);
+    QString tvDescriptionUrl() const { return m_descriptionUrl; }
+    QVariantList knownTvs() const;
+    QVariantList recentSources() const;
+    int selectedTvIndex() const;
+    bool selectedTvUnavailable() const;
 
     // Test and CLI seam: point at a known renderer description URL instead of
     // scanning. The name and model still come from the description itself
@@ -87,6 +103,9 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void setMonitoring(bool active);
     Q_INVOKABLE void refreshState();
+    Q_INVOKABLE void selectKnownTv(int index);
+    Q_INVOKABLE void castRecent(int index);
+    Q_INVOKABLE void clearRecents();
 
     // Pure helpers, tested without any device.
     static QString mimeForUrl(const QUrl &url);
@@ -116,7 +135,8 @@ signals:
     void sourceChanged();
     void statusChanged();
     void playbackChanged();
-    void scanFinished();
+    void historyChanged();
+    void scanFinished(bool found);
     void castFinished(bool ok);
     void actionFinished(bool ok);
     void autoCastChanged();
@@ -125,6 +145,7 @@ private:
     enum class State { Idle, Scanning, Ready, Working, Playing, Paused, Stopped, Error };
 
     using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
+    Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, const QString &historyPath);
     void setBusy(bool busy);
     void setState(State state, int errorCode = 0);
     void refreshStatus();
@@ -141,6 +162,11 @@ private:
     bool applyDetectedStream(const QString &source, const QString &title, bool allowAutoCast);
     void resolveWebPage(const QUrl &pageUrl);
     void startCast();
+    void verifySelectedTv(bool scanOnFailure);
+    void adoptDescription(const QString &url, const QString &name, const QString &model, const QString &control);
+    void markTvUnavailable(const QString &url);
+    void captureCastSource();
+    bool sourceAvailable(const History::RecentSource &source) const;
     void playTransport(int retriesLeft);
     void stopTransport(int retriesLeft);
     void updatePollTimer();
@@ -158,6 +184,10 @@ private:
     MprisWatcher *m_watcher = nullptr;
     bool m_autoCast = false;
     FileServer *m_server = nullptr;
+    History m_history;
+    QMap<QString, QString> m_tvAvailability; // Description URL to "available" or "unavailable".
+    QString m_servedFilePath;
+    History::RecentSource m_pendingSource;
     QString m_detectedSource;
     QString m_resolveAttemptedUrl;
     bool m_busy = false;
