@@ -53,7 +53,12 @@ the TV already understands.
    closes, the network drops), it re-issues `SetAVTransportURI` + `Play`
    for the same stream up to three times with backoff, showing
    "Reconnecting in …" meanwhile. Pressing **Stop** ends the session, and
-   the watchdog never revives a stop you asked for.
+   the watchdog never revives a stop you asked for. When the TV instead
+   rejects the format itself — a 714/716 answer to Set/Play, or a stop
+   right after Play — Beam offers **Convert to MP4** in the same window;
+   the click transcodes the original stream with `ffmpeg` to H.264 Main +
+   AAC, serves the MP4 from Beam's own file server, and casts that.
+   Converting is opt-in only, shows its progress, and can be cancelled.
 4. **Skip the ritual next time.** Beam remembers the TVs it has found and
    the last 10 sources it successfully cast (URLs and files) in
    `history.json` in its app data folder (`~/.local/share/beam`). A known
@@ -74,8 +79,9 @@ the TV already understands.
 
 Developed and tested against a Samsung UN43NU7100 (2018, Tizen). Any DLNA
 MediaRenderer should work; containers and codecs the TV itself cannot decode
-(MKV/HEVC/DTS on many sets) still come back unsupported by the TV — pick a
-different stream in that case.
+(MKV/HEVC/DTS on many sets) come back unsupported by the TV — there,
+**Convert to MP4** transcodes the stream to a profile the set accepts, or
+pick a different stream.
 
 ## Requirements
 
@@ -84,6 +90,8 @@ different stream in that case.
 - For screen casts: `xdg-desktop-portal` with a screencast backend (the
   Hyprland one on Wayland) and `gst-launch-1.0` with the PipeWire, x264
   and MPEG-TS plugins (`pipewiresrc`, `x264enc`, `mpegtsmux`).
+- `ffmpeg` (and `ffprobe`, for conversion progress) only when you use
+  **Convert to MP4** on a stream the TV rejects.
 - A firewall rule letting the TV reach this machine's streaming port,
   restricted to the TV's address:
 
@@ -117,7 +125,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | --- | --- |
 | `beam check` | Scan for a DLNA TV; exit 1 when none answers |
 | `beam source` | Print the Stremio stream VLC is playing |
-| `beam cast <url>` | Play a URL on the TV (detects the stream when omitted) |
+| `beam cast <url> [--convert]` | Play a URL on the TV (detects the stream when omitted); `--convert` transcodes a format-rejected stream to MP4 with ffmpeg first |
 | `beam cast-screen` | Cast the screen to the TV (portal picker; Ctrl+C stops) |
 | `beam pause` | Pause or resume playback |
 | `beam stop` | Stop playback |
@@ -154,7 +162,9 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   container.
 - **The TV says the resource is not supported.** That is the TV's player
   rejecting the file itself (codec/container it cannot decode), not the
-  cast. Choose another stream of the same title — MP4/H.264 with AAC is the
+  cast. Press **Convert to MP4** in the window (or re-run the CLI cast with
+  `--convert`) to transcode the stream to H.264/AAC MP4 and cast that, or
+  choose another stream of the same title — MP4/H.264 with AAC is the
   safest bet on older sets.
 - **"No Stremio stream is playing in VLC or mpv."** The stream must be open
   in an external player (Stremio's internal player exposes its URL neither
@@ -199,7 +209,9 @@ DLNA calls, and the pure helpers for metadata/SOAP building), with
 `src/screencapturer.h`), `src/gstscreenencoder.{h,cpp}` (the encoding
 pipeline, behind `src/screenencoder.h`) and `src/liveserver.{h,cpp}`
 (serving the live TS), and `src/history.{h,cpp}` (saved TVs
-and recent sources, one JSON file saved atomically); `src/Main.qml`
+and recent sources, one JSON file saved atomically), and
+`src/ffmpegtranscoder.{h,cpp}` behind the `src/transcoder.h` seam (the
+ffmpeg conversion a codec rejection offers); `src/Main.qml`
 is layout and keys only, and `src/main.cpp` carries the CLI. Tests drive the
 real window against a fake DLNA renderer, plus the theme/translator and the
 i18n catalogs (`en.json` is the source list; `da` and `pt` ship complete).

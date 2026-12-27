@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QMap>
 #include <QObject>
 #include <QString>
@@ -15,6 +16,7 @@ class FilePicker;
 class FileServer;
 class LiveServer;
 class MprisWatcher;
+class Transcoder;
 class QNetworkAccessManager;
 class ScreenCapturer;
 class ScreenEncoder;
@@ -58,20 +60,28 @@ class Backend : public QObject {
     Q_PROPERTY(int selectedTvIndex READ selectedTvIndex NOTIFY historyChanged)
     Q_PROPERTY(bool selectedTvUnavailable READ selectedTvUnavailable NOTIFY historyChanged)
     Q_PROPERTY(bool screenCasting READ screenCasting NOTIFY screenCastingChanged)
+    Q_PROPERTY(bool convertOffered READ convertOffered NOTIFY convertOfferedChanged)
+    Q_PROPERTY(bool converting READ converting NOTIFY convertingChanged)
+    Q_PROPERTY(int convertProgress READ convertProgress NOTIFY convertProgressChanged)
 
 public:
     // The history path defaults to the app data location; tests pass a temp
     // file so they never read or write the user's real history. The watcher
     // is the MPRIS follower the player streams arrive through; without one,
-    // Beam follows VLC/mpv over D-Bus itself. Tests inject fakes for both.
+    // Beam follows VLC/mpv over D-Bus itself. The transcoder converts a
+    // rejected stream to MP4; without one, Beam converts with ffmpeg itself.
+    // Tests inject fakes for both.
     explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr, const QString &historyPath = {});
     Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent = nullptr);
     Backend(FilePicker *picker, MprisWatcher *watcher, const QString &historyPath);
     // The screen seams, beside the file picker's and the watcher's: who asks
     // for a screen through the portal, and who encodes it. Without them Beam
-    // uses the portal and GStreamer itself; tests inject fakes for both.
+    // uses the portal and GStreamer itself; tests inject fakes for both. The
+    // transcoder converts a rejected stream to MP4; without one, Beam
+    // converts with ffmpeg itself. Tests inject fakes for both seams.
     Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capturer, ScreenEncoder *encoder,
             const QString &historyPath);
+    Backend(FilePicker *picker, MprisWatcher *watcher, Transcoder *transcoder, const QString &historyPath = {});
     ~Backend() override;
 
     // Called by main() for the GUI only; tests and the CLI drive the actions
@@ -121,6 +131,13 @@ public:
     QVariantList recentSources() const;
     int selectedTvIndex() const;
     bool selectedTvUnavailable() const;
+    // A Set/Play failure the TV answers for an undecodable format (714/716),
+    // or a stop right after Play, offers a one-click conversion of the
+    // current source instead of leaving only the failure on screen.
+    bool convertOffered() const { return m_convertOffered; }
+    bool converting() const { return m_converting; }
+    // Percent converted, 0 to 100; -1 while the fraction is unknown.
+    int convertProgress() const { return m_convertProgress; }
 
     // Test and CLI seam: point at a known renderer description URL instead of
     // scanning. The name and model still come from the description itself
@@ -148,6 +165,12 @@ public:
     Q_INVOKABLE void selectKnownTv(int index);
     Q_INVOKABLE void castRecent(int index);
     Q_INVOKABLE void clearRecents();
+    // Converts the source whose cast the TV rejected to H.264/AAC MP4,
+    // serves it from Beam's own file server and casts that instead.
+    // Opt-in only: nothing converts until this is pressed.
+    Q_INVOKABLE void convertToMp4();
+    // Cancels a running conversion and drops its partial output.
+    Q_INVOKABLE void cancelConvert();
 
     // Pure helpers, tested without any device.
     static QString mimeForUrl(const QUrl &url);
@@ -175,6 +198,15 @@ public:
     static int muteFromXml(const QByteArray &xml);
     static int upnpErrorCode(const QByteArray &xml);
     static QString lanIpv4();
+    // The fallback decision, pure: a Set/Play failure with one of these
+    // codes is the TV rejecting the stream's format (714 illegal MIME type,
+    // 716 resource not found on Samsung sets), which a conversion may fix.
+    // Other errors (701 transitioning, transport problems) are not offers.
+    static bool isCodecRejection(int upnpErrorCode);
+    // A stop this soon after Play, having gotten nowhere in the stream, is
+    // the other codec rejection: the TV accepted the URI, tried to decode,
+    // and quit. A stop after real playback is the watchdog's business.
+    static bool stoppedRightAfterPlay(qint64 elapsedMs, int positionSeconds);
 
 signals:
     void busyChanged();
@@ -194,18 +226,34 @@ signals:
     void screenCastingChanged();
     void scanFinished(bool found);
     void castFinished(bool ok);
+    void convertOfferedChanged();
+    void convertingChanged();
+    void convertProgressChanged();
+    void convertFinished(bool ok);
     void actionFinished(bool ok);
     void autoCastChanged();
 
 private:
-    enum class State { Idle, Scanning, Ready, Working, SelectingScreen, Playing, Paused, Stopped, Reconnecting, Error };
+    enum class State {
+        Idle,
+        Scanning,
+        Ready,
+        Working,
+        SelectingScreen,
+        Playing,
+        Paused,
+        Stopped,
+        Reconnecting,
+        Converting,
+        Error
+    };
     // Seek support is learned, not assumed: unknown until a probe seek to the
     // current position (or a user seek) settles it for this playback.
     enum class SeekState { Unknown, Probing, Supported, Unsupported };
 
     using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
-    Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capturer, ScreenEncoder *encoder, QObject *parent,
-            const QString &historyPath);
+    Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capturer, ScreenEncoder *encoder,
+            Transcoder *transcoder, QObject *parent, const QString &historyPath);
     void setBusy(bool busy);
     void setState(State state, int errorCode = 0);
     void refreshStatus();
@@ -249,6 +297,19 @@ private:
     void adoptDescription(const QString &url, const QString &name, const QString &model, const QString &control);
     void markTvUnavailable(const QString &url);
     void captureCastSource();
+    // The source as the user asked for it, before serving or resolving
+    // rewrote the URL; for a converted cast, the pre-conversion source.
+    History::RecentSource snapshotSource() const;
+    // Offers converting the current source; false when there is nothing
+    // convertible or the source already is the converted MP4.
+    bool offerConversion();
+    bool offerConversionForError(int upnpErrorCode);
+    void clearConvertOffer();
+    void setConvertOffered(bool offered);
+    void setConverting(bool converting);
+    void setConvertProgress(int percent);
+    void removeConvertedFile();
+    void onConversionFinished(bool ok);
     bool sourceAvailable(const History::RecentSource &source) const;
     void playTransport(int retriesLeft);
     void stopTransport(int retriesLeft);
@@ -270,6 +331,7 @@ private:
 
     FilePicker *m_picker = nullptr;
     MprisWatcher *m_watcher = nullptr;
+    Transcoder *m_transcoder = nullptr;
     bool m_autoCast = false;
     FileServer *m_server = nullptr;
     ScreenCapturer *m_capturer = nullptr;
@@ -323,6 +385,19 @@ private:
     int m_watchdogBaseDelayMs = 3000;
     int m_watchdogRemainingMs = 0;
     int m_retrySecondsLeft = 0;
+    // Conversion fallback: offered after a codec rejection, running only
+    // while m_converting holds. m_convertSource is the source to convert and
+    // to remember in history; m_convertOutput is its MP4 on disk, served
+    // like any cast file until the next conversion replaces it.
+    bool m_convertOffered = false;
+    bool m_converting = false;
+    bool m_convertCancelled = false;
+    int m_convertProgress = -1;
+    History::RecentSource m_convertSource;
+    QString m_convertOutput;
+    // When the current playback's Play succeeded; the early-stop decision
+    // measures from here, never from a later confirming poll.
+    QElapsedTimer m_playClock;
     State m_state = State::Idle;
     int m_errorCode = 0;
     QString m_statusText;

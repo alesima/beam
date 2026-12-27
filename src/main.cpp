@@ -36,9 +36,12 @@ const char *usageText =
     "  beam open                     Open the window (default)\n"
     "  beam check [--json]           Scan for a DLNA TV on this network\n"
     "  beam source [--json]          Print the Stremio stream VLC is playing\n"
-    "  beam cast <url> [--title T] [--tv <description-url>] [--json]\n"
+    "  beam cast <url> [--title T] [--tv <description-url>] [--convert] [--json]\n"
     "                                  Play a URL on the TV (detects the Stremio\n"
-    "                                  stream when no URL is given)\n"
+    "                                  stream when no URL is given). With\n"
+    "                                  --convert, a stream the TV rejects for\n"
+    "                                  its format is transcoded to MP4 with\n"
+    "                                  ffmpeg and the MP4 is cast instead\n"
     "  beam cast-screen [--tv <url>] [--json]\n"
     "                                  Cast the screen (asks through the\n"
     "                                  screencast portal which one to share)\n"
@@ -267,8 +270,41 @@ int runCli(Backend &backend, const QStringList &args) {
         bool ok = false;
         backend.cast();
         if (!waitSignal(&Backend::castFinished, 60000, &ok) || !ok) {
-            std::fprintf(stderr, "The TV did not start playback: %s\n", qPrintable(backend.statusText()));
-            return 1;
+            if (args.contains("--convert") && backend.convertOffered()) {
+                // The TV rejected the format: convert to MP4 (as long as
+                // that takes) and cast the result. Both finishes are
+                // connected before converting, which can complete
+                // synchronously on a refused start.
+                bool converted = false;
+                bool convertOk = false;
+                bool castAgain = false;
+                bool castOk = false;
+                const auto convertedConnection = QObject::connect(
+                    &backend, &Backend::convertFinished, &backend, [&](bool value) {
+                        convertOk = value;
+                        converted = true;
+                    });
+                const auto castConnection = QObject::connect(
+                    &backend, &Backend::castFinished, &backend, [&](bool value) {
+                        if (converted) {
+                            castOk = value;
+                            castAgain = true;
+                        }
+                    });
+                backend.convertToMp4();
+                const bool settled =
+                    waitUntil([&] { return castAgain || (converted && !convertOk); }, 3600000);
+                QObject::disconnect(convertedConnection);
+                QObject::disconnect(castConnection);
+                ok = settled && converted && convertOk && castOk;
+            }
+            if (!ok) {
+                std::fprintf(stderr, "The TV did not start playback: %s\n", qPrintable(backend.statusText()));
+                if (backend.convertOffered() && !args.contains("--convert"))
+                    std::fprintf(stderr, "This looks like a format the TV cannot play. "
+                                         "Re-run with --convert to transcode it to MP4.\n");
+                return 1;
+            }
         }
         refresh();
         report({{"url", url}});

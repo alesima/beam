@@ -22,10 +22,12 @@
 
 #include "backend.h"
 #include "dbusmpriswatcher.h"
+#include "ffmpegtranscoder.h"
 #include "fileserver.h"
 #include "gstscreenencoder.h"
 #include "liveserver.h"
 #include "mpriswatcher.h"
+#include "transcoder.h"
 #include "history.h"
 #include "portalscreencapturer.h"
 #include "screencapturer.h"
@@ -90,6 +92,12 @@ struct FakeTv {
     int positionSeconds = 754;
     int durationSeconds = 5400;
     bool seekAccepted = true;
+    // The next N SetAVTransportURI (or Play) requests fail with this UPnP
+    // error instead of succeeding: a TV rejecting the stream's format.
+    int setRejectionsRemaining = 0;
+    int setRejectionCode = 716;
+    int playRejectionsRemaining = 0;
+    int playRejectionCode = 716;
     QMap<QTcpSocket *, QByteArray> buffers;
 
     bool start() {
@@ -168,9 +176,24 @@ struct FakeTv {
             const bool rendering = action == "GetVolume" || action == "SetVolume" || action == "GetMute"
                                    || action == "SetMute";
             const QString service = rendering ? "RenderingControl" : "AVTransport";
+            bool rejected = false;
+            int rejectionCode = 0;
+            if (action == "SetAVTransportURI" && setRejectionsRemaining > 0) {
+                --setRejectionsRemaining;
+                rejected = true;
+                rejectionCode = setRejectionCode;
+            } else if (action == "Play" && playRejectionsRemaining > 0) {
+                --playRejectionsRemaining;
+                rejected = true;
+                rejectionCode = playRejectionCode;
+            }
+            if (rejected) {
+                status = 500;
+                body = faultBody(rejectionCode);
+            }
             if (action == "SetAVTransportURI")
                 lastSetBody = request;
-            else if (action == "Play" && !stayStopped)
+            else if (action == "Play" && !stayStopped && !rejected)
                 transportState = "PLAYING";
             else if (action == "Pause")
                 transportState = "PAUSED_PLAYBACK";
@@ -291,6 +314,48 @@ struct FakeScreenEncoder : ScreenEncoder {
             emit dataReady(bytes);
     }
     void fail() { emit failed(QStringLiteral("encoder died")); }
+};
+
+// A transcoder that never runs ffmpeg: Succeed writes plain bytes to the
+// output and finishes, Fail writes a partial file and fails, Hang stays
+// running (at 42%) until cancelled, like a conversion still going.
+struct FakeTranscoder : Transcoder {
+    enum class Mode { Succeed, Fail, Hang };
+    Mode mode = Mode::Succeed;
+    bool availableFlag = true;
+    QString lastInput;
+    QString lastOutput;
+    bool running = false;
+    int cancelCalls = 0;
+
+    bool available() const override { return availableFlag; }
+    bool isRunning() const override { return running; }
+    void start(const QString &input, const QString &output) override {
+        lastInput = input;
+        lastOutput = output;
+        running = true;
+        if (mode == Mode::Hang) {
+            write(output, "partial");
+            emit progressChanged(42);
+            return;
+        }
+        QTimer::singleShot(10, this, [this, output] {
+            if (!running)
+                return;
+            write(output, mode == Mode::Succeed ? "converted-mp4" : "partial");
+            running = false;
+            if (mode == Mode::Succeed)
+                emit progressChanged(100);
+            emit finished(mode == Mode::Succeed);
+        });
+    }
+    void cancel() override {
+        ++cancelCalls;
+        if (running) {
+            running = false;
+            emit finished(false);
+        }
+    }
 };
 
 // A VLC-shaped MPRIS player on the real session bus, for the watcher test:
@@ -837,6 +902,184 @@ private slots:
         QVERIFY(!backend.reconnecting());
         QVERIFY(!backend.playing() && !backend.paused());
     }
+    void codecRejectionAndEarlyStopDecisions() {
+        // 714/716 on Set or Play is the TV rejecting the format; other
+        // errors are transitions and transport trouble, never an offer.
+        QVERIFY(Backend::isCodecRejection(714));
+        QVERIFY(Backend::isCodecRejection(716));
+        QVERIFY(!Backend::isCodecRejection(701));
+        QVERIFY(!Backend::isCodecRejection(718));
+        QVERIFY(!Backend::isCodecRejection(0));
+        QVERIFY(!Backend::isCodecRejection(-1));
+
+        QVERIFY(Backend::stoppedRightAfterPlay(0, 0));
+        QVERIFY(Backend::stoppedRightAfterPlay(14999, 5));
+        QVERIFY(!Backend::stoppedRightAfterPlay(15000, 0));
+        QVERIFY(!Backend::stoppedRightAfterPlay(5000, 6));
+        QVERIFY(!Backend::stoppedRightAfterPlay(5000, 754));
+        QVERIFY(!Backend::stoppedRightAfterPlay(-1, 0));
+    }
+
+    void ffmpegArgumentsAndProgressParsing() {
+        const QStringList args = FfmpegTranscoder::arguments("in.mkv", "out.mp4");
+        QCOMPARE(args.last(), QString("out.mp4"));
+        QCOMPARE(args.at(args.indexOf("-i") + 1), QString("in.mkv"));
+        QCOMPARE(args.at(args.indexOf("-profile:v") + 1), QString("main"));
+        QVERIFY(args.contains("libx264"));
+        QVERIFY(args.contains("aac"));
+        QVERIFY(args.contains("0:a:0?"));
+        QVERIFY(args.contains("+faststart"));
+
+        QCOMPARE(FfmpegTranscoder::probeArguments("in.mkv").last(), QString("in.mkv"));
+        QVERIFY(FfmpegTranscoder::probeArguments("in.mkv").contains("format=duration"));
+
+        QCOMPARE(FfmpegTranscoder::positionMsFromProgressLine("out_time_us=1500000"), qint64(1500));
+        QCOMPARE(FfmpegTranscoder::positionMsFromProgressLine("out_time=00:01:30.500000"), qint64(90500));
+        QCOMPARE(FfmpegTranscoder::positionMsFromProgressLine("frame=42"), qint64(-1));
+
+        QCOMPARE(FfmpegTranscoder::percentFor(50000, 100000), 50);
+        QCOMPARE(FfmpegTranscoder::percentFor(150000, 100000), 100);
+        QCOMPARE(FfmpegTranscoder::percentFor(-1, 100000), -1);
+        QCOMPARE(FfmpegTranscoder::percentFor(10, 0), -1);
+
+        QCOMPARE(FfmpegTranscoder::durationMsFromProbeOutput("12.5\n"), qint64(12500));
+        QCOMPARE(FfmpegTranscoder::durationMsFromProbeOutput("N/A"), qint64(-1));
+        QCOMPARE(FfmpegTranscoder::durationMsFromProbeOutput(""), qint64(-1));
+    }
+
+    void codecFailureOffersConvertWhichCastsTheMp4() {
+        QTemporaryDir dir;
+        const QString movie = dir.filePath("movie.mkv");
+        QVERIFY(write(movie, "fake-mkv-bytes"));
+        FakeTv tv;
+        tv.setRejectionsRemaining = 1;
+        tv.setRejectionCode = 716;
+        QVERIFY(tv.start());
+        FakeTranscoder transcoder;
+        Backend backend(nullptr, nullptr, &transcoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("file://" + movie);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.convertOffered(), 8000);
+        QVERIFY(!backend.playing());
+        QCOMPARE(backend.statusText(), QString("The TV returned error 716."));
+
+        // One click converts the original file, serves the MP4 from Beam's
+        // own file server and casts that; history keeps the original file.
+        backend.convertToMp4();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        QCOMPARE(transcoder.lastInput, movie);
+        QVERIFY(transcoder.lastOutput.endsWith(".mp4"));
+        QVERIFY(QFileInfo::exists(transcoder.lastOutput));
+        QVERIFY(backend.servingFile());
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 2);
+        QVERIFY(tv.lastSetBody.contains("/file"));
+        QVERIFY(!backend.convertOffered());
+        QCOMPARE(backend.recentSources().size(), 1);
+        QCOMPARE(backend.recentSources().first().toMap().value("url").toString(), movie);
+        QCOMPARE(backend.recentSources().first().toMap().value("kind").toString(), QString("file"));
+
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void codecFailureFromPlayOffersConvert() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        tv.playRejectionsRemaining = 3;
+        tv.playRejectionCode = 714;
+        QVERIFY(tv.start());
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        // Play is retried twice before its failure is final.
+        QTRY_VERIFY_WITH_TIMEOUT(backend.convertOffered(), 15000);
+        QCOMPARE(tv.actions.count("Play"), 3);
+        QCOMPARE(backend.statusText(), QString("The TV returned error 714."));
+        QVERIFY(!backend.playing());
+    }
+
+    void conversionFailureReoffersAndCancelFreesTheApp() {
+        QTemporaryDir dir;
+        const QString movie = dir.filePath("movie.mkv");
+        QVERIFY(write(movie, "fake-mkv-bytes"));
+        FakeTv tv;
+        tv.setRejectionsRemaining = 1;
+        QVERIFY(tv.start());
+        FakeTranscoder transcoder;
+        Backend backend(nullptr, nullptr, &transcoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("file://" + movie);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.convertOffered(), 8000);
+
+        // No ffmpeg: the click explains, keeps the offer, and blocks nothing.
+        transcoder.availableFlag = false;
+        backend.convertToMp4();
+        QVERIFY(!backend.converting());
+        QVERIFY(!backend.busy());
+        QVERIFY(backend.convertOffered());
+        QCOMPARE(backend.statusText(), QString("ffmpeg was not found. Install it to convert this stream."));
+
+        // A failed conversion drops its partial output and offers again.
+        transcoder.availableFlag = true;
+        transcoder.mode = FakeTranscoder::Mode::Fail;
+        backend.convertToMp4();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.converting(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.convertOffered() && !backend.busy(), 8000);
+        QVERIFY(!QFileInfo::exists(transcoder.lastOutput));
+        QCOMPARE(backend.statusText(), QString("Conversion to MP4 failed."));
+
+        // Cancelling a running conversion frees the window at once.
+        transcoder.mode = FakeTranscoder::Mode::Hang;
+        backend.convertToMp4();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.converting() && backend.convertProgress() == 42, 8000);
+        QVERIFY(backend.busy());
+        backend.cancelConvert();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.converting() && !backend.busy(), 8000);
+        QVERIFY(transcoder.cancelCalls >= 1);
+        QVERIFY(!backend.convertOffered());
+        QVERIFY(!QFileInfo::exists(transcoder.lastOutput));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.statusText(), QString("Ready: [TV] Samsung 7 Series (43)"), 8000);
+    }
+
+    void earlyStopOffersConvert() {
+        FakeTv tv;
+        tv.positionSeconds = 0;
+        tv.durationSeconds = 0;
+        QVERIFY(tv.start());
+        QTemporaryDir dir;
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        // A long watchdog window: the replay countdown must not fire before
+        // the offer can be read, and must not replay within this test.
+        backend.setWatchdogForTest(3, 30000);
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        {
+            QSignalSpy refreshed(&backend, &Backend::actionFinished);
+            backend.refreshState();
+            QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+        }
+        backend.setMonitoring(false);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
+
+        // The TV accepts Play, then stops at the start: conversion offered,
+        // while the watchdog countdown runs alongside it as before.
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.convertOffered(), 8000);
+        QVERIFY(backend.reconnecting());
+        QTest::qWait(400);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
+
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.reconnecting(), 8000);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
+    }
+
     void mprisNamesAndMetadataAreUnderstood() {
         QVERIFY(DbusMprisWatcher::watchesService("org.mpris.MediaPlayer2.vlc"));
         QVERIFY(DbusMprisWatcher::watchesService("org.mpris.MediaPlayer2.mpv"));
@@ -1626,6 +1869,68 @@ private slots:
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowOffersConvertAndCancelConversion() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeTv tv;
+        tv.setRejectionsRemaining = 1;
+        QVERIFY(tv.start());
+        FakeTranscoder transcoder;
+        transcoder.mode = FakeTranscoder::Mode::Hang;
+        Backend backend(nullptr, nullptr, &transcoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/movie.mkv");
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // The rejection offers Convert to MP4 in the window itself.
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.convertOffered(), 8000);
+        auto *convertButton = item(window->contentItem(), "convertButton");
+        QVERIFY(convertButton);
+        QTRY_VERIFY(convertButton->property("visible").toBool());
+        QTRY_VERIFY(convertButton->property("enabled").toBool());
+        QCOMPARE(convertButton->property("text").toString(), QString("Convert to MP4"));
+
+        // Clicking it starts the conversion: progress shows, Cancel waits.
+        const QPointF convertCenter =
+            convertButton->mapToScene(QPointF(convertButton->width() / 2, convertButton->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, convertCenter.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(backend.converting(), 8000);
+        auto *progress = item(window->contentItem(), "convertProgress");
+        QVERIFY(progress);
+        QTRY_VERIFY(progress->property("visible").toBool());
+        QTRY_COMPARE(progress->property("value").toInt(), 42);
+        auto *cancelButton = item(window->contentItem(), "cancelConvertButton");
+        QVERIFY(cancelButton);
+        QTRY_VERIFY(cancelButton->property("visible").toBool());
+
+        // Cancel frees the window: nothing converting, nothing busy.
+        const QPointF cancelCenter =
+            cancelButton->mapToScene(QPointF(cancelButton->width() / 2, cancelButton->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, cancelCenter.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.converting() && !backend.busy(), 8000);
+        QTRY_VERIFY(!convertButton->property("visible").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

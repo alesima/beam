@@ -241,6 +241,50 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
             }
 
+            // A codec rejection (or a stop right after Play) offers the
+            // conversion right here, next to Cast; while it runs, its
+            // progress and a way out replace the offer.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                visible: backend.convertOffered || backend.converting
+
+                Button {
+                    objectName: "convertButton"
+                    text: qsTr("Convert to MP4")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    visible: backend.convertOffered && !backend.converting
+                    enabled: backend.tvFound && !backend.busy
+                    onClicked: backend.convertToMp4()
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: backend.convertOffered && !backend.converting
+                    text: qsTr("The TV may not support this stream's format.")
+                    color: theme.colors.muted || theme.foreground
+                    wrapMode: Text.Wrap
+                }
+                ProgressBar {
+                    objectName: "convertProgress"
+                    Layout.fillWidth: true
+                    visible: backend.converting
+                    focusPolicy: Qt.NoFocus
+                    from: 0
+                    to: 100
+                    value: Math.max(0, backend.convertProgress)
+                    indeterminate: backend.convertProgress < 0
+                }
+                Button {
+                    objectName: "cancelConvertButton"
+                    text: qsTr("Cancel")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    visible: backend.converting
+                    onClicked: backend.cancelConvert()
+                }
+            }
+
             // The sliders are synced by hand, not bound: a bound value would
             // fight the thumb while it is being dragged, and a poll landing
             // mid-drag would snap it back. While pressed, the backend's word
