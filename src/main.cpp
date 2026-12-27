@@ -14,13 +14,20 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <csignal>
 #include <cstdio>
 
 #include "backend.h"
+#include "portalfilepicker.h"
 #include "theme.h"
 #include "translator.h"
 
 namespace {
+
+volatile std::sig_atomic_t stopRequested = 0;
+void handleStopSignal(int) {
+    stopRequested = 1;
+}
 
 const char *usageText =
     "Beam — cast a stream to the TV on this network\n"
@@ -141,17 +148,18 @@ int runCli(Backend &backend, const QStringList &args) {
 
     if (command == "source") {
         backend.detectStream();
-        if (!backend.streamDetected() && backend.sourceUrl().isEmpty()) {
+        const QString detected = backend.detectedSource().isEmpty() ? backend.sourceUrl() : backend.detectedSource();
+        if (!backend.streamDetected() && detected.isEmpty()) {
             if (!json)
-                std::fprintf(stderr, "No Stremio stream is playing in VLC or mpv.\n");
+                std::fprintf(stderr, "No stream is playing in VLC or mpv.\n");
             else
                 printJson({{"found", false}});
             return 1;
         }
         if (json)
-            printJson({{"found", true}, {"url", backend.sourceUrl()}, {"label", backend.sourceLabel()}});
+            printJson({{"found", true}, {"url", detected}, {"label", backend.sourceLabel()}});
         else
-            std::printf("%s\n", qPrintable(backend.sourceUrl()));
+            std::printf("%s\n", qPrintable(detected));
         return 0;
     }
 
@@ -183,7 +191,21 @@ int runCli(Backend &backend, const QStringList &args) {
         }
         refresh();
         report({{"url", url}});
-        return backend.playing() || backend.paused() ? 0 : 1;
+        if (!backend.playing() && !backend.paused())
+            return 1;
+        if (backend.servingFile()) {
+            // The TV downloads from this process; stay alive hosting the
+            // file until stopped, or playback dies with the server.
+            std::signal(SIGINT, handleStopSignal);
+            std::signal(SIGTERM, handleStopSignal);
+            if (!json)
+                std::printf("Serving the file from this process. Ctrl+C stops.\n");
+            while (!stopRequested)
+                waitUntil([&] { return stopRequested != 0; }, 3600000);
+            backend.stop();
+            waitUntil([&] { return !backend.playing() && !backend.paused(); }, 10000);
+        }
+        return 0;
     }
 
     if (command == "pause") {
@@ -245,7 +267,8 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    Backend backend;
+    PortalFilePicker picker;
+    Backend backend(&picker);
     QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
 
     if (args.contains("--help") || args.contains("-h")) {

@@ -119,6 +119,13 @@ ApplicationWindow {
                     focusPolicy: Qt.NoFocus
                     onClicked: backend.detectStream()
                 }
+                Button {
+                    objectName: "fileButton"
+                    text: qsTr("Cast a file…")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    onClicked: backend.castFile()
+                }
                 Label {
                     Layout.fillWidth: true
                     visible: backend.streamDetected

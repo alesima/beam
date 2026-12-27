@@ -27,10 +27,14 @@ the TV already understands.
    (`http://<host>:9197/dmr`) and reads the friendly name, model, and
    AVTransport control URL from there.
 2. **Detect the stream.** Beam scans `/proc` for a VLC or mpv process
-   carrying a Stremio streaming-server URL (`http://127.0.0.1:11470/...`).
-   Open the stream in an external player first and Beam picks it up on
-   start, or whenever you press **Detect from Stremio** (`Ctrl+D`). Any
-   other URL can be pasted into the field instead.
+   carrying media — a Stremio streaming-server URL
+   (`http://127.0.0.1:11470/...`), any other HTTP stream, a local file, or a
+   playlist whose first entry is taken. Open the media in an external player
+   first and Beam picks it up on start, or whenever you press **Detect from
+   Stremio**. Any other direct URL can be pasted into the field instead, a
+   local file can be picked with **Cast a file…** (Beam serves it itself),
+   and a web page URL (YouTube and friends) is resolved to its direct stream
+   with `yt-dlp` before casting.
 3. **Cast.** The TV must download the stream from this machine, so Beam
    rewrites `127.0.0.1` to this machine's LAN address. It first asks the
    server what it is sending — a HEAD request for its Content-Type and DLNA
@@ -54,7 +58,8 @@ different stream in that case.
   restricted to the TV's address:
 
   ```bash
-  sudo ufw allow from <tv-ip> to any port 11470 proto tcp
+  sudo ufw allow from <tv-ip> to any port 11470 proto tcp   # Stremio server
+  sudo ufw allow from <tv-ip> to any port 18081 proto tcp   # Beam file casts
   ```
 
 ## Usage

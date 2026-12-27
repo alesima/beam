@@ -1,4 +1,5 @@
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -13,9 +14,11 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QtTest>
 
 #include "backend.h"
+#include "fileserver.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -277,6 +280,59 @@ private slots:
         QCOMPARE(Backend::detectStreamInProc(proc.path()), QString("http://127.0.0.1:11470/token/0?"));
     }
 
+    void streamDetectionFindsLocalFilesAndPlaylists() {
+        QTemporaryDir dir;
+        const QString movie = dir.filePath("movie.mp4");
+        QVERIFY(write(movie, "fake-movie"));
+        const QString playlist = dir.filePath("list.m3u");
+        QVERIFY(write(playlist, "#EXTM3U\n#EXTINF:-1,A stream\nhttp://example.com/live/a.mp4\n"));
+
+        auto fakeProc = [&](const QString &name, const QString &vlcArg) {
+            Q_UNUSED(name)
+            QTemporaryDir proc;
+            QDir(proc.path()).mkpath("4242");
+            const QString arguments = QString("vlc") + QChar('\0') + vlcArg + QChar('\0');
+            if (!write(proc.filePath("4242/cmdline"), arguments.toUtf8()))
+                return QString();
+            return Backend::detectStreamInProc(proc.path());
+        };
+        QCOMPARE(fakeProc("file", movie), movie);
+        QCOMPARE(fakeProc("playlist", playlist), QString("http://example.com/live/a.mp4"));
+        QCOMPARE(Backend::localMediaFromArgs({"vlc", dir.filePath("notes.txt")}), QString());
+        QCOMPARE(Backend::mediaKindForPath(movie), QString("video"));
+        QVERIFY(Backend::ytDlpArgs("https://www.youtube.com/watch?v=x").contains("--format"));
+        QCOMPARE(Backend::ytDlpArgs("https://www.youtube.com/watch?v=x").last(),
+                 QString("https://www.youtube.com/watch?v=x"));
+    }
+
+    void fileServerServesRangesAndDlnaHeaders() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("clip.mkv");
+        QVERIFY(write(path, "0123456789abcdef"));
+        FileServer server;
+        QVERIFY(server.start(path, "127.0.0.1"));
+        const QUrl url(server.url());
+        QVERIFY(url.path() == "/file");
+        auto exchange = [&](const QByteArray &request) {
+            QTcpSocket socket;
+            socket.connectToHost(url.host(), quint16(url.port()));
+            if (!socket.waitForConnected(3000))
+                return QByteArray();
+            QEventLoop loop;
+            QTimer::singleShot(8000, &loop, &QEventLoop::quit);
+            QObject::connect(&socket, &QTcpSocket::disconnected, &loop, &QEventLoop::quit);
+            socket.write(request);
+            loop.exec();
+            return socket.readAll();
+        };
+        const QByteArray ranged = exchange("GET /file HTTP/1.1\r\nHost: x\r\nRange: bytes=4-9\r\n\r\n");
+        QVERIFY(ranged.startsWith("HTTP/1.1 206"));
+        QVERIFY(ranged.endsWith("456789"));
+        const QByteArray head = exchange("HEAD /file HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(head.contains("Content-Type: video/x-matroska"));
+        QVERIFY(head.contains("contentFeatures.dlna.org: DLNA.ORG_OP=01"));
+    }
+
     void metadataNamesTheMp4ProfileTheTvAccepts() {
         QCOMPARE(Backend::mimeForUrl(QUrl("http://x/movie.mp4")), QString("video/mp4"));
         const QString metadata = Backend::didlMetadata("A & B <C>", QUrl("http://127.0.0.1:11470/t/movie.mp4?x=1&y=2"));
@@ -336,6 +392,24 @@ private slots:
         backend.stop();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
         QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void castLocalFileServesItAndPlays() {
+        QTemporaryDir dir;
+        const QString movie = dir.filePath("movie.mp4");
+        QVERIFY(write(movie, "fake-movie-bytes"));
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend;
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("file://" + movie);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        QVERIFY(tv.lastSetBody.contains("/file"));
+        QVERIFY(!tv.lastSetBody.contains("file://"));
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
     }
 
     void themeFallsBack() {

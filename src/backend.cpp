@@ -1,6 +1,11 @@
 #include "backend.h"
 
+#include "filepicker.h"
+#include "fileserver.h"
+
 #include <QDir>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
@@ -35,7 +40,15 @@ QString tagText(const QByteArray &xml, const QString &tag) {
 
 } // namespace
 
-Backend::Backend(QObject *parent) : QObject(parent) {
+Backend::Backend(FilePicker *picker, QObject *parent) : QObject(parent), m_picker(picker) {
+    m_server = new FileServer(this);
+    if (m_picker) {
+        connect(m_picker, &FilePicker::mediaSelected, this, [this](const QList<QUrl> &urls) {
+            if (!urls.isEmpty() && serveFile(urls.first().toLocalFile()))
+                cast();
+        });
+        connect(m_picker, &FilePicker::failed, this, [this](const QString &) { setState(State::Error, -9); });
+    }
     m_net = new QNetworkAccessManager(this);
     m_ssdp = new QUdpSocket(this);
     m_ssdpTimer = new QTimer(this);
@@ -142,7 +155,11 @@ void Backend::refreshStatus() {
         else if (m_errorCode == -2)
             text = tr("Enter a stream URL first.");
         else if (m_errorCode == -3)
-            text = tr("No Stremio stream is playing in VLC or mpv.");
+            text = tr("No stream is playing in VLC or mpv.");
+        else if (m_errorCode == -9)
+            text = tr("The file picker is unavailable.");
+        else if (m_errorCode == -12)
+            text = tr("yt-dlp was not found. Install it to cast web pages.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -224,7 +241,7 @@ QString Backend::protocolInfoFor(const QUrl &url, const QString &mimeOverride, c
     // A stream with no file extension (Stremio's token URL) declares "*" here
     // and the TV answers error 714, Illegal MIME type; the caller probes the
     // real Content-Type instead and passes it as the override.
-    if (mime == "video/mp4" && features == "*")
+    if (mime == "video/mp4")
         // Samsung's player rejects a plain video/mp4 declaration and answers
         // "not supported"; naming the HD AVC profile it advertises is accepted.
         return "http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HD_720p_AAC;DLNA.ORG_CI=0";
@@ -300,6 +317,36 @@ QString Backend::streamUrlFromArgs(const QStringList &args) {
     return firstHttp;
 }
 
+QString Backend::mediaKindForPath(const QString &path) {
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix == "mp4" || suffix == "mkv" || suffix == "mov" || suffix == "avi" || suffix == "webm"
+        || suffix == "m4v" || suffix == "mpg" || suffix == "mpeg" || suffix == "ts")
+        return "video";
+    if (suffix == "mp3" || suffix == "m4a" || suffix == "aac" || suffix == "wav" || suffix == "flac"
+        || suffix == "ogg")
+        return "audio";
+    return {};
+}
+
+QString Backend::localMediaFromArgs(const QStringList &args) {
+    for (const QString &arg : args.mid(1)) {
+        const QString candidate = arg.startsWith("file://") ? QUrl(arg).toLocalFile() : arg;
+        if (!candidate.startsWith('/') || !QFileInfo(candidate).isFile())
+            continue;
+        const QString suffix = QFileInfo(candidate).suffix().toLower();
+        if (suffix == "m3u" || suffix == "m3u8")
+            return candidate;
+        if (!mediaKindForPath(candidate).isEmpty())
+            return candidate;
+    }
+    return {};
+}
+
+QStringList Backend::ytDlpArgs(const QString &url) {
+    return {"-g", "--format", "best[height<=1080][ext=mp4]/best[height<=1080]/best", "--no-playlist",
+            "--no-warnings", url};
+}
+
 QString Backend::detectStreamInProc(const QString &root) {
     const QDir proc(root);
     for (const QFileInfo &entry : proc.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
@@ -322,6 +369,24 @@ QString Backend::detectStreamInProc(const QString &root) {
         const QString url = streamUrlFromArgs(args);
         if (!url.isEmpty())
             return url;
+        const QString local = localMediaFromArgs(args);
+        if (local.isEmpty())
+            continue;
+        const QString suffix = QFileInfo(local).suffix().toLower();
+        if (suffix == "m3u" || suffix == "m3u8") {
+            // VLC was handed a playlist file; the stream is its first URL.
+            QFile playlist(local);
+            if (playlist.open(QIODevice::ReadOnly)) {
+                const QStringList lines = QString::fromUtf8(playlist.readAll()).split('\n');
+                for (const QString &line : lines) {
+                    const QString trimmed = line.trimmed();
+                    if (trimmed.startsWith("http://") || trimmed.startsWith("https://"))
+                        return trimmed;
+                }
+            }
+            continue;
+        }
+        return local;
     }
     return {};
 }
@@ -541,19 +606,90 @@ void Backend::probeHosts() {
 // --- stream detection -------------------------------------------------------
 
 void Backend::detectStream() {
-    const QString url = detectStreamInProc(QStringLiteral("/proc"));
-    if (url.isEmpty()) {
+    const QString source = detectStreamInProc(QStringLiteral("/proc"));
+    m_detectedSource = source;
+    if (source.isEmpty()) {
         m_streamDetected = false;
         m_sourceLabel.clear();
         emit sourceChanged();
         setState(State::Error, -3);
         return;
     }
-    setSourceUrl(url);
-    const QString fileName = QFileInfo(QUrl(url).path()).fileName();
+    if (!source.startsWith("http")) {
+        // A local file (or a playlist VLC resolved for us): serve it here so
+        // the TV can reach it, exactly like a Stremio localhost stream.
+        if (serveFile(source)) {
+            m_streamDetected = true;
+            emit sourceChanged();
+        }
+        return;
+    }
+    setSourceUrl(source);
+    const QString fileName = QFileInfo(QUrl(source).path()).fileName();
     m_sourceLabel = fileName.contains('.') ? fileName : QString();
     m_streamDetected = true;
     emit sourceChanged();
+}
+
+bool Backend::servingFile() const {
+    return m_server && m_server->isServing();
+}
+
+bool Backend::serveFile(const QString &path) {
+    if (mediaKindForPath(path).isEmpty() || !QFileInfo::exists(path)) {
+        setState(State::Error, 0);
+        return false;
+    }
+    if (!m_server->start(path, lanIpv4())) {
+        setState(State::Error, 0);
+        return false;
+    }
+    setSourceUrl(m_server->url());
+    m_sourceLabel = QFileInfo(path).fileName();
+    emit sourceChanged();
+    return true;
+}
+
+void Backend::castFile() {
+    if (!m_picker) {
+        setState(State::Error, -9);
+        return;
+    }
+    m_picker->openMedia();
+}
+
+void Backend::resolveWebPage(const QUrl &pageUrl) {
+    const QString ytDlp = QStandardPaths::findExecutable("yt-dlp");
+    if (ytDlp.isEmpty()) {
+        setBusy(false);
+        setState(State::Error, -12);
+        emit castFinished(false);
+        return;
+    }
+    auto *process = new QProcess(this);
+    connect(process, &QProcess::finished, this, [this, process](int code, QProcess::ExitStatus status) {
+        process->deleteLater();
+        const QStringList lines = QString::fromUtf8(process->readAllStandardOutput()).split('\n');
+        const QString resolved = lines.value(0).trimmed();
+        if (code == 0 && status == QProcess::NormalExit && resolved.startsWith("http")) {
+            setSourceUrl(resolved);
+            startCast();
+            return;
+        }
+        setBusy(false);
+        setState(State::Error, 0);
+        emit castFinished(false);
+    });
+    process->setProgram(ytDlp);
+    process->setArguments(ytDlpArgs(pageUrl.toString()));
+    process->start();
+    if (!process->waitForStarted(5000)) {
+        process->disconnect();
+        delete process;
+        setBusy(false);
+        setState(State::Error, -12);
+        emit castFinished(false);
+    }
 }
 
 // --- transport ----------------------------------------------------------------
@@ -564,6 +700,17 @@ void Backend::cast() {
     if (m_descriptionUrl.isEmpty()) {
         setState(State::Error, -1);
         return;
+    }
+    if (m_sourceUrl.startsWith("file://")) {
+        if (!serveFile(QUrl(m_sourceUrl).toLocalFile())) {
+            emit castFinished(false);
+            return;
+        }
+    } else if (m_sourceUrl.startsWith('/') && QFileInfo::exists(m_sourceUrl)) {
+        if (!serveFile(m_sourceUrl)) {
+            emit castFinished(false);
+            return;
+        }
     }
     const QUrl source(m_sourceUrl);
     if (!source.isValid() || (!source.scheme().startsWith("http"))) {
@@ -611,6 +758,13 @@ void Backend::startCast() {
     const QUrl url(rewriteLocalhost(QUrl(m_sourceUrl), lanIpv4()));
     const QString title = m_sourceLabel.isEmpty() ? QFileInfo(url.path()).fileName() : m_sourceLabel;
     probeMime(url, [this, url, title](const QString &mime, const QString &features) {
+        if (mime == "text/html" && m_resolveAttemptedUrl != m_sourceUrl) {
+            // A web page (YouTube and friends), not a stream: resolve it to
+            // the direct media URL with yt-dlp, then cast that instead.
+            m_resolveAttemptedUrl = m_sourceUrl;
+            resolveWebPage(QUrl(m_sourceUrl));
+            return;
+        }
         const QString metadata = didlMetadata(title, url, mime, features);
         const QString inner = setUriInner(url, metadata);
         soapCall("SetAVTransportURI", inner, [this](bool ok, const QByteArray &body, int) {

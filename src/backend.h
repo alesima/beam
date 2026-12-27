@@ -7,15 +7,19 @@
 #include <QUrl>
 #include <functional>
 
+class FilePicker;
+class FileServer;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QUdpSocket;
 class QTimer;
 
 // Beam's one job: find a DLNA media renderer (the Samsung TV) on the local
-// network and play a stream URL on it — typically the Stremio streaming
-// server's localhost URL, detected from the VLC process Stremio launched,
-// rewritten to this machine's LAN address so the TV can reach it.
+// network and play media on it — a stream URL detected from VLC/mpv (a
+// Stremio localhost URL, any other HTTP stream, or a local file, which Beam
+// serves itself), a pasted direct link, a local file, or a web page resolved
+// to a direct stream with yt-dlp. Localhost URLs are rewritten to this
+// machine's LAN address so the TV can reach them.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
@@ -31,7 +35,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool paused READ paused NOTIFY playbackChanged)
 
 public:
-    explicit Backend(QObject *parent = nullptr);
+    explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr);
 
     // Called by main() for the GUI only; tests and the CLI drive the actions
     // directly, so constructing a Backend never touches the network.
@@ -47,6 +51,8 @@ public:
     void setSourceUrl(const QString &url);
     QString sourceLabel() const { return m_sourceLabel; }
     bool streamDetected() const { return m_streamDetected; }
+    QString detectedSource() const { return m_detectedSource; }
+    bool servingFile() const;
     QString statusText() const { return m_statusText; }
     bool playing() const { return m_playing; }
     bool paused() const { return m_paused; }
@@ -60,6 +66,7 @@ public:
 
     Q_INVOKABLE void scan();
     Q_INVOKABLE void detectStream();
+    Q_INVOKABLE void castFile();
     Q_INVOKABLE void cast();
     Q_INVOKABLE void pauseToggle();
     Q_INVOKABLE void stop();
@@ -77,6 +84,9 @@ public:
     static QString setUriInner(const QUrl &url, const QString &metadata);
     static QString rewriteLocalhost(const QUrl &url, const QString &lanIp);
     static QString streamUrlFromArgs(const QStringList &args);
+    static QString mediaKindForPath(const QString &path);
+    static QString localMediaFromArgs(const QStringList &args);
+    static QStringList ytDlpArgs(const QString &url);
     static QString detectStreamInProc(const QString &root);
     static bool parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control);
     static QString transportStateFromXml(const QByteArray &xml);
@@ -107,6 +117,8 @@ private:
     void finishScan(bool found);
     void probeHosts();
     void probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done);
+    bool serveFile(const QString &path);
+    void resolveWebPage(const QUrl &pageUrl);
     void startCast();
     void playTransport(int retriesLeft);
     void stopTransport(int retriesLeft);
@@ -121,6 +133,10 @@ private:
     int m_scanInFlight = 0;
     bool m_scanIsSsdpPhase = false;
 
+    FilePicker *m_picker = nullptr;
+    FileServer *m_server = nullptr;
+    QString m_detectedSource;
+    QString m_resolveAttemptedUrl;
     bool m_busy = false;
     bool m_scanning = false;
     bool m_monitoring = true;
