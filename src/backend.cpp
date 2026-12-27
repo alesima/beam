@@ -1,7 +1,9 @@
 #include "backend.h"
 
+#include "dbusmpriswatcher.h"
 #include "filepicker.h"
 #include "fileserver.h"
+#include "mpriswatcher.h"
 
 #include <QDir>
 #include <QProcess>
@@ -42,7 +44,21 @@ QString tagText(const QByteArray &xml, const QString &tag) {
 } // namespace
 
 Backend::Backend(FilePicker *picker, QObject *parent, const QString &historyPath)
+    : Backend(picker, nullptr, parent, historyPath) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent)
+    : Backend(picker, watcher, parent, {}) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, const QString &historyPath)
+    : Backend(picker, watcher, nullptr, historyPath) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, const QString &historyPath)
     : QObject(parent), m_picker(picker), m_history(historyPath) {
+    // No watcher handed in means Beam follows the players itself; the
+    // watcher only touches the bus from startWatching(), never here.
+    m_watcher = watcher ? watcher : new DbusMprisWatcher(this);
+    connect(m_watcher, &MprisWatcher::streamChanged, this,
+            [this](const QString &url, const QString &title) { applyDetectedStream(url, title, true); });
     m_server = new FileServer(this);
     if (m_picker) {
         connect(m_picker, &FilePicker::mediaSelected, this, [this](const QList<QUrl> &urls) {
@@ -121,6 +137,18 @@ void Backend::start() {
         return;
     }
     scan();
+}
+
+void Backend::startWatching() {
+    if (m_watcher)
+        m_watcher->startWatching();
+}
+
+void Backend::setAutoCast(bool on) {
+    if (m_autoCast == on)
+        return;
+    m_autoCast = on;
+    emit autoCastChanged();
 }
 
 void Backend::setBusy(bool busy) {
@@ -779,29 +807,84 @@ void Backend::probeHosts() {
 // --- stream detection -------------------------------------------------------
 
 void Backend::detectStream() {
-    const QString source = detectStreamInProc(QStringLiteral("/proc"));
-    m_detectedSource = source;
+    // Following the players from here on: what they report next lands
+    // through the watcher without another press, and what they are already
+    // playing is their current stream. The /proc scan is the fallback for a
+    // player with no MPRIS presence on the bus.
+    startWatching();
+    QString source = m_watcher ? m_watcher->currentUrl() : QString();
+    const QString title = m_watcher ? m_watcher->currentTitle() : QString();
+    if (source.isEmpty())
+        source = detectStreamInProc(QStringLiteral("/proc"));
     if (source.isEmpty()) {
+        m_detectedSource.clear();
         m_streamDetected = false;
         m_sourceLabel.clear();
         emit sourceChanged();
         setState(State::Error, -3);
         return;
     }
-    if (!source.startsWith("http")) {
-        // A local file (or a playlist VLC resolved for us): serve it here so
-        // the TV can reach it, exactly like a Stremio localhost stream.
-        if (serveFile(source)) {
-            m_streamDetected = true;
+    applyDetectedStream(source, title, false);
+}
+
+bool Backend::applyDetectedStream(const QString &rawSource, const QString &title, bool allowAutoCast) {
+    QString source = rawSource.trimmed();
+    if (source.startsWith(QStringLiteral("file://"))) {
+        // MPRIS reports local media as a file URL; from here it is a path,
+        // served like one the /proc scan found.
+        source = QUrl(source).toLocalFile();
+        if (source.isEmpty())
+            return false;
+    }
+    if (source.isEmpty())
+        return false;
+
+    const bool isHttp = source.startsWith("http");
+    const QString shownTitle = title.simplified();
+    if (source == m_detectedSource) {
+        // The player re-announcing the stream already showing changes
+        // nothing beyond learning what it calls it.
+        if (isHttp && !shownTitle.isEmpty() && shownTitle != m_sourceLabel) {
+            m_sourceLabel = shownTitle;
             emit sourceChanged();
         }
-        return;
+        return false;
     }
-    setSourceUrl(source);
-    const QString fileName = QFileInfo(QUrl(source).path()).fileName();
-    m_sourceLabel = fileName.contains('.') ? fileName : QString();
-    m_streamDetected = true;
-    emit sourceChanged();
+    if (isHttp && m_streamDetected && source == m_sourceUrl) {
+        // Already the source, typed in or detected: remember it as the
+        // detected stream so the next switch counts as new, and leave what
+        // is showing (and possibly playing) alone.
+        m_detectedSource = source;
+        return false;
+    }
+
+    if (!isHttp) {
+        // A local file (or a playlist VLC resolved for us): serve it here so
+        // the TV can reach it, exactly like a Stremio localhost stream. On
+        // failure serveFile has set the error state; m_detectedSource stays
+        // unset so the next report can adopt it.
+        if (!serveFile(source))
+            return false;
+        m_detectedSource = source;
+        m_streamDetected = true;
+        emit sourceChanged();
+    } else {
+        setSourceUrl(source);
+        const QString fileName = QFileInfo(QUrl(source).path()).fileName();
+        m_sourceLabel = !shownTitle.isEmpty() ? shownTitle
+                                              : (fileName.contains('.') ? fileName : QString());
+        m_streamDetected = true;
+        m_detectedSource = source;
+        emit sourceChanged();
+    }
+
+    if (m_state == State::Error && m_errorCode == -3)
+        // A stream is playing after all; the "no stream" complaint is stale.
+        setState(State::Ready);
+
+    if (allowAutoCast && m_autoCast && m_tvFound && !m_busy && !m_scanning)
+        cast();
+    return true;
 }
 
 bool Backend::servingFile() const {

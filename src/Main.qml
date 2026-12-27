@@ -39,6 +39,7 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+D"; onActivated: backend.detectStream() }
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.scan() }
+    Shortcut { sequence: "A"; enabled: !win.typing; onActivated: backend.autoCast = !backend.autoCast }
 
     Item {
         anchors.fill: parent
@@ -157,6 +158,15 @@ ApplicationWindow {
                     color: theme.colors.muted || theme.foreground
                     elide: Text.ElideRight
                 }
+            }
+
+            CheckBox {
+                objectName: "autoCastToggle"
+                text: qsTr("Auto-cast new streams")
+                Material.roundedScale: theme.radius
+                focusPolicy: Qt.NoFocus
+                checked: backend.autoCast
+                onToggled: backend.autoCast = checked
             }
 
             RowLayout {
@@ -288,6 +298,7 @@ ApplicationWindow {
                     { keys: "Space", action: qsTr("Cast, or pause and resume") },
                     { keys: "Ctrl+D", action: qsTr("Detect the Stremio stream") },
                     { keys: "Ctrl+R", action: qsTr("Scan for TVs") },
+                    { keys: "A", action: qsTr("Turn auto-cast on or off") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
                 ]
