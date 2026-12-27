@@ -44,6 +44,14 @@ the TV already understands.
    answered with error 714, and a plain `video/mp4` declaration is answered
    "not supported" — escaped XML text and the advertised profile name are
    what the TV accepts.)
+4. **Skip the ritual next time.** Beam remembers the TVs it has found and
+   the last 10 sources it successfully cast (URLs and files) in
+   `history.json` in its app data folder (`~/.local/share/beam`). A known
+   TV is preselected on open and checked directly at its saved address —
+   by its mDNS name, then by scan, when the address stops answering — and
+   the **Recent** list recasts a source with one click. **Clear** empties
+   the list; a TV that no longer answers or a file that is gone stays listed
+   marked unavailable.
 
 Developed and tested against a Samsung UN43NU7100 (2018, Tizen). Any DLNA
 MediaRenderer should work; containers and codecs the TV itself cannot decode
@@ -65,8 +73,11 @@ different stream in that case.
 ## Usage
 
 1. Play something in Stremio and open it in an external player (VLC).
-2. Open Beam. It scans for the TV and detects the stream on start.
+2. Open Beam. It selects a TV it already knows, when there is one, and
+   detects the stream on start.
 3. Press **Cast** (or `Space`). Pause/resume and stop follow from there.
+   To cast something from last time instead, press **Cast** beside it under
+   **Recent**.
 
 ### Command line
 
@@ -112,6 +123,10 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 - **"No Stremio stream is playing in VLC or mpv."** The stream must be open
   in an external player (Stremio's internal player does not expose its URL).
   Open it externally, then press **Detect from Stremio**.
+- **A saved TV shows as unavailable.** It did not answer at its saved
+  address or its mDNS name. Turn it on, confirm it is on the same network,
+  and press **Scan**; a TV found again at a new address updates its saved
+  entry.
 - **Playback starts then stops.** The TV downloads from this machine; keep
   Stremio (and its streaming server) running while watching, and keep this
   machine awake. Check the firewall rule above if the TV never connects.
@@ -128,8 +143,10 @@ cmake --install build --prefix ~/.local   # install for this user (launcher)
 ```
 
 The logic lives in `src/backend.{h,cpp}` (discovery, stream detection, the
-DLNA calls, and the pure helpers for metadata/SOAP building); `src/Main.qml`
-is layout and keys only, and `src/main.cpp` carries the CLI. Tests drive the
+DLNA calls, and the pure helpers for metadata/SOAP building) and
+`src/history.{h,cpp}` (saved TVs and recent sources, one JSON file saved
+atomically); `src/Main.qml` is layout and keys only, and `src/main.cpp`
+carries the CLI. Tests drive the
 real window against a fake DLNA renderer, plus the theme/translator and the
 i18n catalogs (`en.json` is the source list; `da` and `pt` ship complete).
 

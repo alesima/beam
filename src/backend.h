@@ -1,11 +1,15 @@
 #pragma once
 
 #include <QByteArray>
+#include <QMap>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
+#include <QVariantList>
 #include <functional>
+
+#include "history.h"
 
 class FilePicker;
 class FileServer;
@@ -33,9 +37,15 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playbackChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackChanged)
+    Q_PROPERTY(QVariantList knownTvs READ knownTvs NOTIFY historyChanged)
+    Q_PROPERTY(QVariantList recentSources READ recentSources NOTIFY historyChanged)
+    Q_PROPERTY(int selectedTvIndex READ selectedTvIndex NOTIFY historyChanged)
+    Q_PROPERTY(bool selectedTvUnavailable READ selectedTvUnavailable NOTIFY historyChanged)
 
 public:
-    explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr);
+    // The history path defaults to the app data location; tests pass a temp
+    // file so they never read or write the user's real history.
+    explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr, const QString &historyPath = {});
 
     // Called by main() for the GUI only; tests and the CLI drive the actions
     // directly, so constructing a Backend never touches the network.
@@ -56,6 +66,11 @@ public:
     QString statusText() const { return m_statusText; }
     bool playing() const { return m_playing; }
     bool paused() const { return m_paused; }
+    QString tvDescriptionUrl() const { return m_descriptionUrl; }
+    QVariantList knownTvs() const;
+    QVariantList recentSources() const;
+    int selectedTvIndex() const;
+    bool selectedTvUnavailable() const;
 
     // Test and CLI seam: point at a known renderer description URL instead of
     // scanning. The name and model still come from the description itself
@@ -72,6 +87,9 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void setMonitoring(bool active);
     Q_INVOKABLE void refreshState();
+    Q_INVOKABLE void selectKnownTv(int index);
+    Q_INVOKABLE void castRecent(int index);
+    Q_INVOKABLE void clearRecents();
 
     // Pure helpers, tested without any device.
     static QString mimeForUrl(const QUrl &url);
@@ -101,7 +119,8 @@ signals:
     void sourceChanged();
     void statusChanged();
     void playbackChanged();
-    void scanFinished();
+    void historyChanged();
+    void scanFinished(bool found);
     void castFinished(bool ok);
     void actionFinished(bool ok);
 
@@ -120,6 +139,11 @@ private:
     bool serveFile(const QString &path);
     void resolveWebPage(const QUrl &pageUrl);
     void startCast();
+    void verifySelectedTv(bool scanOnFailure);
+    void adoptDescription(const QString &url, const QString &name, const QString &model, const QString &control);
+    void markTvUnavailable(const QString &url);
+    void captureCastSource();
+    bool sourceAvailable(const History::RecentSource &source) const;
     void playTransport(int retriesLeft);
     void stopTransport(int retriesLeft);
     void updatePollTimer();
@@ -135,6 +159,10 @@ private:
 
     FilePicker *m_picker = nullptr;
     FileServer *m_server = nullptr;
+    History m_history;
+    QMap<QString, QString> m_tvAvailability; // Description URL to "available" or "unavailable".
+    QString m_servedFilePath;
+    History::RecentSource m_pendingSource;
     QString m_detectedSource;
     QString m_resolveAttemptedUrl;
     bool m_busy = false;
