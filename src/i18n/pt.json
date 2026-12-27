@@ -1,6 +1,7 @@
 {
   "%1 is unavailable.": "%1 está indisponível.",
   "Auto-cast new streams": "Transmitir automaticamente streams novos",
+  "Automatic reconnect gave up.": "A reconexão automática desistiu.",
   "Cast": "Transmitir",
   "Cast a file…": "Transmitir um arquivo…",
   "Cast to your TV": "Transmitir para a TV",
@@ -25,6 +26,7 @@
   "Quit": "Sair",
   "Ready: %1": "Pronto: %1",
   "Recent": "Recentes",
+  "Reconnecting in %1 s… (attempt %2 of %3)": "Reconectando em %1 s… (tentativa %2 de %3)",
   "Resume": "Continuar",
   "Scan": "Buscar",
   "Scan for TVs": "Buscar TVs",

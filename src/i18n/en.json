@@ -1,6 +1,7 @@
 {
   "%1 is unavailable.": "%1 is unavailable.",
   "Auto-cast new streams": "Auto-cast new streams",
+  "Automatic reconnect gave up.": "Automatic reconnect gave up.",
   "Cast": "Cast",
   "Cast a file…": "Cast a file…",
   "Cast to your TV": "Cast to your TV",
@@ -25,6 +26,7 @@
   "Quit": "Quit",
   "Ready: %1": "Ready: %1",
   "Recent": "Recent",
+  "Reconnecting in %1 s… (attempt %2 of %3)": "Reconnecting in %1 s… (attempt %2 of %3)",
   "Resume": "Resume",
   "Scan": "Scan",
   "Scan for TVs": "Scan for TVs",

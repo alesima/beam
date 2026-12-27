@@ -47,7 +47,12 @@ the TV already understands.
    type. (Two Samsung quirks live here: metadata wrapped in CDATA is
    answered with error 714, and a plain `video/mp4` declaration is answered
    "not supported" — escaped XML text and the advertised profile name are
-   what the TV accepts.)
+   what the TV accepts.) While the cast session is active, Beam polls the
+   TV's transport state; if playback stops unexpectedly (the TV's player
+   closes, the network drops), it re-issues `SetAVTransportURI` + `Play`
+   for the same stream up to three times with backoff, showing
+   "Reconnecting in …" meanwhile. Pressing **Stop** ends the session, and
+   the watchdog never revives a stop you asked for.
 4. **Skip the ritual next time.** Beam remembers the TVs it has found and
    the last 10 sources it successfully cast (URLs and files) in
    `history.json` in its app data folder (`~/.local/share/beam`). A known

@@ -1,6 +1,7 @@
 {
   "%1 is unavailable.": "%1 er ikke tilgængelig.",
   "Auto-cast new streams": "Send nye streams automatisk",
+  "Automatic reconnect gave up.": "Automatisk genforbindelse gav op.",
   "Cast": "Send",
   "Cast a file…": "Send en fil…",
   "Cast to your TV": "Send til dit TV",
@@ -25,6 +26,7 @@
   "Quit": "Afslut",
   "Ready: %1": "Klar: %1",
   "Recent": "Seneste",
+  "Reconnecting in %1 s… (attempt %2 of %3)": "Genforbinder om %1 s… (forsøg %2 af %3)",
   "Resume": "Fortsæt",
   "Scan": "Søg",
   "Scan for TVs": "Søg efter TV'er",

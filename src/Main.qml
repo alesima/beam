@@ -220,7 +220,7 @@ ApplicationWindow {
                     text: qsTr("Stop")
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
-                    enabled: (backend.playing || backend.paused) && !backend.busy
+                    enabled: (backend.playing || backend.paused || backend.reconnecting) && !backend.busy
                     onClicked: backend.stop()
                 }
                 Item { Layout.fillWidth: true }

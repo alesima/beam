@@ -75,6 +75,11 @@ struct FakeTv {
     QString lastVolumeBody;
     QString lastMuteBody;
     QString transportState = "PLAYING";
+    // When true, Play is accepted but the transport stays STOPPED (a TV that
+    // drops every replay); transportInfoFailures makes that many
+    // GetTransportInfo answers fail outright (TV closed or unreachable).
+    bool stayStopped = false;
+    int transportInfoFailures = 0;
     int volume = 42;
     bool muted = false;
     int positionSeconds = 754;
@@ -160,7 +165,7 @@ struct FakeTv {
             const QString service = rendering ? "RenderingControl" : "AVTransport";
             if (action == "SetAVTransportURI")
                 lastSetBody = request;
-            else if (action == "Play")
+            else if (action == "Play" && !stayStopped)
                 transportState = "PLAYING";
             else if (action == "Pause")
                 transportState = "PAUSED_PLAYBACK";
@@ -182,8 +187,14 @@ struct FakeTv {
                     body = faultBody(716);
                 }
             }
+            QString inner;
+            if (action == "GetTransportInfo" && transportInfoFailures > 0) {
+                --transportInfoFailures;
+                status = 500;
+                inner = "<errorCode>503</errorCode>";
+                body = envelope(action, inner, service);
+            }
             if (status == 200) {
-                QString inner;
                 if (action == "GetTransportInfo")
                     inner = "<CurrentTransportState>" + transportState + "</CurrentTransportState>"
                             "<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>";
@@ -358,6 +369,18 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
 
 class BeamTests : public QObject {
     Q_OBJECT
+
+    // A cast's confirming refresh settles position and volume after the
+    // transport poll and only then clears its in-flight flag, so a poll
+    // hand-driven from a test before that chain lands would be dropped as
+    // a duplicate. The fake TV's position (754 s) is fetched inside that
+    // chain, just before its last volume request; waiting for it plus a
+    // beat lets the chain finish.
+    // (Hand-driven refreshState polls in the watchdog tests call this first.)
+    static void waitForCastRefreshToSettle(Backend &backend) {
+        QTRY_VERIFY_WITH_TIMEOUT(backend.positionSeconds() == 754, 8000);
+        QTest::qWait(100);
+    }
 
 private slots:
     void initTestCase() { QQuickStyle::setStyle("Material"); }
@@ -636,6 +659,129 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
     }
 
+    void watchdogReplaysAfterUnexpectedStop() {
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend;
+        // A window long enough to read the countdown status in.
+        backend.setWatchdogForTest(3, 1500);
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        // Drive the state poll by hand from here, not by the 4 s timer.
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
+
+        // The TV's player closes mid-session: STOPPED with no one asking.
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.reconnecting(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.statusText().contains("Reconnecting in"), 8000);
+
+        // The watchdog re-issues Set+Play for the same stream and recovers.
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("SetAVTransportURI") == 2 && backend.playing(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.reconnecting(), 8000);
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void watchdogIgnoresAManualStop() {
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend;
+        backend.setWatchdogForTest(3, 300);
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+
+        // The user stops on purpose; a later STOPPED report is the tail of
+        // that stop, never something to "fix" by replaying.
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        const int sets = tv.actions.count("SetAVTransportURI");
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTest::qWait(1200);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), sets);
+        QVERIFY(!backend.reconnecting());
+        QCOMPARE(backend.statusText(), QString("Stopped."));
+    }
+
+    void watchdogStopDuringTheRetryWindowCancelsTheReplay() {
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend;
+        backend.setWatchdogForTest(3, 1500);
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.reconnecting(), 8000);
+
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.reconnecting(), 8000);
+        QTest::qWait(2000);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
+        QCOMPARE(backend.statusText(), QString("Stopped."));
+    }
+
+    void watchdogReplaysWhenTheStatePollFails() {
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend;
+        backend.setWatchdogForTest(3, 300);
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        // The cast's own confirming refresh must land before the injected
+        // failure, or it would be the one to consume it.
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+
+        // One poll goes unanswered (player closed, network blip) and the
+        // next one answers again: the replay lands on a live TV.
+        tv.transportInfoFailures = 1;
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.reconnecting(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("SetAVTransportURI") == 2 && backend.playing(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.reconnecting(), 8000);
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void watchdogGivesUpAtTheAttemptCeiling() {
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend;
+        backend.setWatchdogForTest(3, 100);
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
+
+        // Every replay is dropped again at once: three tries, then stop.
+        tv.stayStopped = true;
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.statusText().contains("gave up"), 8000);
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 4);
+        QVERIFY(!backend.reconnecting());
+        QVERIFY(!backend.playing() && !backend.paused());
+    }
     void mprisNamesAndMetadataAreUnderstood() {
         QVERIFY(DbusMprisWatcher::watchesService("org.mpris.MediaPlayer2.vlc"));
         QVERIFY(DbusMprisWatcher::watchesService("org.mpris.MediaPlayer2.mpv"));

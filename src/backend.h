@@ -41,6 +41,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playbackChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackChanged)
+    Q_PROPERTY(bool reconnecting READ reconnecting NOTIFY reconnectingChanged)
     Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
     Q_PROPERTY(bool muted READ muted NOTIFY mutedChanged)
     Q_PROPERTY(bool volumeAvailable READ volumeAvailable NOTIFY volumeAvailableChanged)
@@ -81,6 +82,11 @@ public:
     QString statusText() const { return m_statusText; }
     bool playing() const { return m_playing; }
     bool paused() const { return m_paused; }
+    bool reconnecting() const { return m_reconnecting; }
+
+    // Test seam: shrink the watchdog's retry window so a test need not wait
+    // out production backoff (3 tries, 3 s doubling) against the fake TV.
+    void setWatchdogForTest(int maxAttempts, int baseDelayMs);
     int volume() const { return m_volume; }
     bool muted() const { return m_muted; }
     // True once the renderer's RenderingControl has answered at least once;
@@ -163,6 +169,7 @@ signals:
     void sourceChanged();
     void statusChanged();
     void playbackChanged();
+    void reconnectingChanged();
     void volumeChanged();
     void mutedChanged();
     void volumeAvailableChanged();
@@ -175,7 +182,7 @@ signals:
     void autoCastChanged();
 
 private:
-    enum class State { Idle, Scanning, Ready, Working, Playing, Paused, Stopped, Error };
+    enum class State { Idle, Scanning, Ready, Working, Playing, Paused, Stopped, Reconnecting, Error };
     // Seek support is learned, not assumed: unknown until a probe seek to the
     // current position (or a user seek) settles it for this playback.
     enum class SeekState { Unknown, Probing, Supported, Unsupported };
@@ -218,11 +225,16 @@ private:
     void playTransport(int retriesLeft);
     void stopTransport(int retriesLeft);
     void updatePollTimer();
+    void setReconnecting(bool reconnecting);
+    void scheduleReconnect();
+    void startReconnectAttempt();
+    void reconnectFailed();
 
     QNetworkAccessManager *m_net = nullptr;
     QUdpSocket *m_ssdp = nullptr;
     QTimer *m_ssdpTimer = nullptr;
     QTimer *m_poll = nullptr;
+    QTimer *m_watchdogTimer = nullptr;
     QList<QNetworkReply *> m_scanReplies;
     QStringList m_scanQueue;
     int m_scanInFlight = 0;
@@ -255,11 +267,24 @@ private:
     SeekState m_seekState = SeekState::Unknown;
     int m_seekProbeAttempts = 0;
     bool m_refreshInFlight = false;
+    bool m_refreshPending = false;
     QString m_sourceUrl;
     QString m_sourceLabel;
     bool m_streamDetected = false;
     bool m_playing = false;
     bool m_paused = false;
+    // Session watchdog: a cast the user started and did not stop. While it
+    // holds, an unexpected STOPPED (or failing state poll) replays the same
+    // stream a bounded number of times; a manual stop clears it for good.
+    bool m_sessionActive = false;
+    bool m_manualStop = false;
+    bool m_reconnecting = false;
+    bool m_replayInProgress = false;
+    int m_watchdogAttempts = 0;
+    int m_watchdogMaxAttempts = 3;
+    int m_watchdogBaseDelayMs = 3000;
+    int m_watchdogRemainingMs = 0;
+    int m_retrySecondsLeft = 0;
     State m_state = State::Idle;
     int m_errorCode = 0;
     QString m_statusText;
