@@ -13,8 +13,11 @@
 
 class FilePicker;
 class FileServer;
+class LiveServer;
 class MprisWatcher;
 class QNetworkAccessManager;
+class ScreenCapturer;
+class ScreenEncoder;
 class QNetworkReply;
 class QUdpSocket;
 class QTimer;
@@ -22,8 +25,9 @@ class QTimer;
 // Beam's one job: find a DLNA media renderer (the Samsung TV) on the local
 // network and play media on it — a stream URL detected from VLC/mpv (a
 // Stremio localhost URL, any other HTTP stream, or a local file, which Beam
-// serves itself), a pasted direct link, a local file, or a web page resolved
-// to a direct stream with yt-dlp. The player is followed over MPRIS, so a
+// serves itself), a pasted direct link, a local file, a web page resolved
+// to a direct stream with yt-dlp, or the screen itself, captured through
+// the screencast portal and served live as MPEG-TS. The player is followed over MPRIS, so a
 // new stream there replaces the source here without a click (the /proc scan
 // stays as the manual fallback), and optionally goes straight to the TV.
 // Localhost URLs are rewritten to this machine's LAN address so the TV can
@@ -53,6 +57,7 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList recentSources READ recentSources NOTIFY historyChanged)
     Q_PROPERTY(int selectedTvIndex READ selectedTvIndex NOTIFY historyChanged)
     Q_PROPERTY(bool selectedTvUnavailable READ selectedTvUnavailable NOTIFY historyChanged)
+    Q_PROPERTY(bool screenCasting READ screenCasting NOTIFY screenCastingChanged)
 
 public:
     // The history path defaults to the app data location; tests pass a temp
@@ -62,6 +67,12 @@ public:
     explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr, const QString &historyPath = {});
     Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent = nullptr);
     Backend(FilePicker *picker, MprisWatcher *watcher, const QString &historyPath);
+    // The screen seams, beside the file picker's and the watcher's: who asks
+    // for a screen through the portal, and who encodes it. Without them Beam
+    // uses the portal and GStreamer itself; tests inject fakes for both.
+    Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capturer, ScreenEncoder *encoder,
+            const QString &historyPath);
+    ~Backend() override;
 
     // Called by main() for the GUI only; tests and the CLI drive the actions
     // directly, so constructing a Backend never touches the network.
@@ -79,6 +90,9 @@ public:
     bool streamDetected() const { return m_streamDetected; }
     QString detectedSource() const { return m_detectedSource; }
     bool servingFile() const;
+    // A screen cast is on its way or on the TV: the capture, the encoder and
+    // the live server that feed it are all running until the cast stops.
+    bool screenCasting() const { return m_screenCasting; }
     QString statusText() const { return m_statusText; }
     bool playing() const { return m_playing; }
     bool paused() const { return m_paused; }
@@ -121,6 +135,7 @@ public:
     Q_INVOKABLE void scan();
     Q_INVOKABLE void detectStream();
     Q_INVOKABLE void castFile();
+    Q_INVOKABLE void castScreen();
     Q_INVOKABLE void cast();
     Q_INVOKABLE void pauseToggle();
     Q_INVOKABLE void stop();
@@ -176,19 +191,21 @@ signals:
     void positionChanged();
     void seekSupportedChanged();
     void historyChanged();
+    void screenCastingChanged();
     void scanFinished(bool found);
     void castFinished(bool ok);
     void actionFinished(bool ok);
     void autoCastChanged();
 
 private:
-    enum class State { Idle, Scanning, Ready, Working, Playing, Paused, Stopped, Reconnecting, Error };
+    enum class State { Idle, Scanning, Ready, Working, SelectingScreen, Playing, Paused, Stopped, Reconnecting, Error };
     // Seek support is learned, not assumed: unknown until a probe seek to the
     // current position (or a user seek) settles it for this playback.
     enum class SeekState { Unknown, Probing, Supported, Unsupported };
 
     using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
-    Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, const QString &historyPath);
+    Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capturer, ScreenEncoder *encoder, QObject *parent,
+            const QString &historyPath);
     void setBusy(bool busy);
     void setState(State state, int errorCode = 0);
     void refreshStatus();
@@ -216,6 +233,17 @@ private:
     // only a watcher-reported change may follow the auto-cast toggle.
     bool applyDetectedStream(const QString &source, const QString &title, bool allowAutoCast);
     void resolveWebPage(const QUrl &pageUrl);
+    // The screen-cast seam, end to end: startLiveCast puts the encoder's
+    // output on the live server and casts its URL once the encoder reports
+    // started; teardownScreenCast stops encoder, server and portal session
+    // without touching the reported state, and failScreenCast adds the
+    // error report on top. abortCastIfScreenDead settles a cast attempt
+    // (fresh or replay) whose encoder died under it.
+    void startLiveCast(quint32 pipewireNodeId);
+    void teardownScreenCast();
+    void failScreenCast(int errorCode);
+    bool abortCastIfScreenDead();
+    void setScreenCasting(bool casting);
     void startCast();
     void verifySelectedTv(bool scanOnFailure);
     void adoptDescription(const QString &url, const QString &name, const QString &model, const QString &control);
@@ -244,6 +272,16 @@ private:
     MprisWatcher *m_watcher = nullptr;
     bool m_autoCast = false;
     FileServer *m_server = nullptr;
+    ScreenCapturer *m_capturer = nullptr;
+    ScreenEncoder *m_encoder = nullptr;
+    LiveServer *m_liveServer = nullptr;
+    bool m_screenCasting = false;
+    // True from the cast-screen press until Play succeeds (or the cast is
+    // given up on): a failure in that window still owes a castFinished.
+    bool m_screenPending = false;
+    // The encoder reported started and has not failed or been stopped since.
+    bool m_captureActive = false;
+    QString m_liveUrl;
     History m_history;
     QMap<QString, QString> m_tvAvailability; // Description URL to "available" or "unavailable".
     QString m_servedFilePath;

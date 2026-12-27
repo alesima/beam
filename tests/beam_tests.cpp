@@ -23,8 +23,13 @@
 #include "backend.h"
 #include "dbusmpriswatcher.h"
 #include "fileserver.h"
+#include "gstscreenencoder.h"
+#include "liveserver.h"
 #include "mpriswatcher.h"
 #include "history.h"
+#include "portalscreencapturer.h"
+#include "screencapturer.h"
+#include "screenencoder.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -236,6 +241,56 @@ struct FakeMprisWatcher : MprisWatcher {
         title = name;
         emit streamChanged(stream, name);
     }
+};
+
+// A screen picked without a portal: select() is it being chosen in the
+// dialog, fail() and cancel() the other two ways the dialog can end.
+struct FakeScreenCapturer : ScreenCapturer {
+    enum class Mode {
+        Select,
+        Fail,
+        Cancel
+    };
+    Mode mode = Mode::Select;
+    uint nodeId = 42;
+    bool requested = false;
+    bool released = false;
+
+    void requestScreen() override {
+        requested = true;
+        if (mode == Mode::Select)
+            emit screenSelected(nodeId);
+        else if (mode == Mode::Fail)
+            emit failed(QStringLiteral("no portal"));
+        else
+            emit cancelled();
+    }
+    void releaseScreen() override { released = true; }
+};
+
+// An encoder that starts on command and hands over bytes when the test
+// says so; fail() is it dying mid-cast, failOnStart it dying on launch.
+struct FakeScreenEncoder : ScreenEncoder {
+    bool failOnStart = false;
+    bool startedFlag = false;
+    bool stopped = false;
+    uint nodeId = 0;
+
+    void start(uint id) override {
+        nodeId = id;
+        if (failOnStart) {
+            emit failed(QStringLiteral("encoder died"));
+            return;
+        }
+        startedFlag = true;
+        emit started();
+    }
+    void stop() override { stopped = true; }
+    void emitBytes(const QByteArray &bytes) {
+        if (startedFlag)
+            emit dataReady(bytes);
+    }
+    void fail() { emit failed(QStringLiteral("encoder died")); }
 };
 
 // A VLC-shaped MPRIS player on the real session bus, for the watcher test:
@@ -1136,6 +1191,188 @@ private slots:
         QTRY_COMPARE(theme.radius(), 8);
     }
 
+    void screenPipelineIsLowLatencyH264Ts() {
+        const QString pipeline = GstScreenEncoder::gstArgs(42).join(' ');
+        QVERIFY(pipeline.contains("pipewiresrc"));
+        QVERIFY(pipeline.contains("path=42"));
+        QVERIFY(pipeline.contains("x264enc"));
+        QVERIFY(pipeline.contains("tune=zerolatency"));
+        QVERIFY(pipeline.contains("key-int-max=30"));
+        QVERIFY(pipeline.contains("mpegtsmux"));
+        QVERIFY(pipeline.contains("fdsink"));
+        QCOMPARE(Backend::mimeForUrl(QUrl("http://127.0.0.1:18081/live.ts")), QString("video/vnd.dlna.mpeg-tts"));
+        QVERIFY(Backend::protocolInfoFor(QUrl("http://127.0.0.1:18081/live.ts")).contains("video/vnd.dlna.mpeg-tts"));
+    }
+
+    void portalStreamsYieldTheFirstNode() {
+        QCOMPARE(PortalScreenCapturer::nodeIdFromStreams(QVariant::fromValue(ScreenStreams{{42, {}}, {7, {}}})),
+                 42u);
+        QCOMPARE(PortalScreenCapturer::nodeIdFromStreams(QVariant::fromValue(ScreenStreams{})), 0u);
+        QCOMPARE(PortalScreenCapturer::nodeIdFromStreams(QVariant()), 0u);
+    }
+
+    void liveServerStreamsFedBytes() {
+        LiveServer server;
+        QVERIFY(server.start("127.0.0.1"));
+        const QUrl url(server.url());
+        QVERIFY(url.path() == "/live.ts");
+        QVERIFY(url.port() > 0);
+
+        // HEAD answers the TS type with DLNA features and no body, and
+        // consumes nothing: the GET after it still gets the stream.
+        {
+            QTcpSocket head;
+            QByteArray seen;
+            connect(&head, &QTcpSocket::readyRead, [&] { seen += head.readAll(); });
+            head.connectToHost(url.host(), quint16(url.port()));
+            QVERIFY(head.waitForConnected(3000));
+            head.write("HEAD /live.ts HTTP/1.1\r\nHost: x\r\n\r\n");
+            QTRY_VERIFY_WITH_TIMEOUT(seen.contains("video/vnd.dlna.mpeg-tts"), 8000);
+            QVERIFY(seen.contains("contentFeatures.dlna.org"));
+        }
+
+        QTcpSocket socket;
+        QByteArray received;
+        connect(&socket, &QTcpSocket::readyRead, [&] { received += socket.readAll(); });
+        socket.connectToHost(url.host(), quint16(url.port()));
+        QVERIFY(socket.waitForConnected(3000));
+        socket.write("GET /live.ts HTTP/1.1\r\nHost: x\r\n\r\n");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("video/vnd.dlna.mpeg-tts"), 8000);
+        QVERIFY(!received.contains("Content-Length"));
+        server.feed("first-chunk");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("first-chunk"), 8000);
+        server.feed("second-chunk");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("second-chunk"), 8000);
+        server.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(socket.state() == QAbstractSocket::UnconnectedState, 8000);
+    }
+
+    void screenCastPlaysOnTvAndStopsCleanly() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        FakeMprisWatcher watcher;
+        FakeScreenCapturer capturer;
+        FakeScreenEncoder encoder;
+        Backend backend(nullptr, &watcher, &capturer, &encoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+
+        backend.castScreen();
+        QVERIFY(capturer.requested);
+        QCOMPARE(encoder.nodeId, 42u);
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        QVERIFY(backend.screenCasting());
+        QVERIFY(tv.lastSetBody.contains("/live.ts"));
+        QVERIFY(tv.lastSetBody.contains("video/vnd.dlna.mpeg-tts"));
+        // A live URL is never remembered as a recent source.
+        QVERIFY(backend.recentSources().isEmpty());
+        waitForCastRefreshToSettle(backend);
+
+        // The TV downloads from the live server: connect as it would, and
+        // what the encoder hands over is what arrives.
+        static const QRegularExpression liveUrlPattern(R"(http://\S+/live\.ts)");
+        const QUrl liveUrl(liveUrlPattern.match(tv.lastSetBody).captured());
+        QVERIFY(liveUrl.isValid());
+        QTcpSocket socket;
+        QByteArray received;
+        connect(&socket, &QTcpSocket::readyRead, [&] { received += socket.readAll(); });
+        socket.connectToHost(liveUrl.host(), quint16(liveUrl.port()));
+        QVERIFY(socket.waitForConnected(3000));
+        socket.write("GET /live.ts HTTP/1.1\r\nHost: x\r\n\r\n");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("video/vnd.dlna.mpeg-tts"), 8000);
+        encoder.emitBytes("screen-bytes");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("screen-bytes"), 8000);
+
+        // Stop ends the TV playback and tears the capture down with it.
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        QVERIFY(tv.actions.contains("Stop"));
+        QVERIFY(encoder.stopped);
+        QVERIFY(capturer.released);
+        QVERIFY(!backend.screenCasting());
+        QTRY_VERIFY_WITH_TIMEOUT(socket.state() == QAbstractSocket::UnconnectedState, 8000);
+    }
+
+    void screenCastReportsPortalFailure() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        FakeMprisWatcher watcher;
+        FakeScreenCapturer capturer;
+        capturer.mode = FakeScreenCapturer::Mode::Fail;
+        FakeScreenEncoder encoder;
+        Backend backend(nullptr, &watcher, &capturer, &encoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+
+        backend.castScreen();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.statusText() == "Screen capture is unavailable or failed.", 8000);
+        QVERIFY(!backend.screenCasting());
+        QVERIFY(!backend.busy());
+        QCOMPARE(encoder.nodeId, 0u);
+        QVERIFY(!tv.actions.contains("SetAVTransportURI"));
+        QVERIFY(!tv.actions.contains("Play"));
+    }
+
+    void screenCastReportsCancel() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        FakeMprisWatcher watcher;
+        FakeScreenCapturer capturer;
+        capturer.mode = FakeScreenCapturer::Mode::Cancel;
+        FakeScreenEncoder encoder;
+        Backend backend(nullptr, &watcher, &capturer, &encoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+
+        backend.castScreen();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.statusText() == "Screen cast cancelled.", 8000);
+        QVERIFY(!backend.screenCasting());
+        QVERIFY(!backend.busy());
+        QCOMPARE(encoder.nodeId, 0u);
+        QVERIFY(!tv.actions.contains("Play"));
+    }
+
+    void screenCastReportsEncoderStartFailure() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        FakeMprisWatcher watcher;
+        FakeScreenCapturer capturer;
+        FakeScreenEncoder encoder;
+        encoder.failOnStart = true;
+        Backend backend(nullptr, &watcher, &capturer, &encoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+
+        backend.castScreen();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.statusText() == "Screen capture is unavailable or failed.", 8000);
+        QVERIFY(!backend.screenCasting());
+        QVERIFY(capturer.released);
+        QVERIFY(!tv.actions.contains("SetAVTransportURI"));
+        QVERIFY(!tv.actions.contains("Play"));
+    }
+
+    void screenCastReportsEncoderFailureMidCast() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        FakeMprisWatcher watcher;
+        FakeScreenCapturer capturer;
+        FakeScreenEncoder encoder;
+        Backend backend(nullptr, &watcher, &capturer, &encoder, dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+
+        backend.castScreen();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
+
+        encoder.fail();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.screenCasting(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.statusText() == "Screen capture is unavailable or failed.", 8000);
+        QVERIFY(capturer.released);
+    }
+
     void translatorFallsBackToEnglish() {
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language", dir.path());
@@ -1288,6 +1525,10 @@ private slots:
         // The caption reads on the accent: black on the fallback yellow.
         QCOMPARE(castButton->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
+        // With a TV known and nothing casting, Cast screen… is offered too.
+        auto *screenButton = item(window->contentItem(), "screenButton");
+        QVERIFY(screenButton);
+        QVERIFY(screenButton->property("enabled").toBool());
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);

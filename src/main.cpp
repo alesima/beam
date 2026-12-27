@@ -39,6 +39,9 @@ const char *usageText =
     "  beam cast <url> [--title T] [--tv <description-url>] [--json]\n"
     "                                  Play a URL on the TV (detects the Stremio\n"
     "                                  stream when no URL is given)\n"
+    "  beam cast-screen [--tv <url>] [--json]\n"
+    "                                  Cast the screen (asks through the\n"
+    "                                  screencast portal which one to share)\n"
     "  beam pause [--tv <url>] [--json]\n"
     "                                  Pause or resume playback on the TV\n"
     "  beam stop [--tv <url>] [--json]\n"
@@ -186,6 +189,18 @@ int runCli(Backend &backend, const QStringList &args) {
         QObject::disconnect(connection);
         return arrived && ok;
     };
+    // The TV downloads from this process, so a cast it hosts (a file, the
+    // screen) stays alive until Ctrl+C, then stops the TV on the way out.
+    auto stayAliveHosting = [&](const char *message) {
+        std::signal(SIGINT, handleStopSignal);
+        std::signal(SIGTERM, handleStopSignal);
+        if (!json)
+            std::printf("%s\n", message);
+        while (!stopRequested)
+            waitUntil([&] { return stopRequested != 0; }, 3600000);
+        backend.stop();
+        waitUntil([&] { return !backend.playing() && !backend.paused(); }, 10000);
+    };
     auto firstArgument = [&]() {
         for (int i = 2; i < args.size(); ++i) {
             if (!args.at(i).startsWith('-') && !args.value(i - 1).startsWith('-'))
@@ -259,18 +274,25 @@ int runCli(Backend &backend, const QStringList &args) {
         report({{"url", url}});
         if (!backend.playing() && !backend.paused())
             return 1;
-        if (backend.servingFile()) {
-            // The TV downloads from this process; stay alive hosting the
-            // file until stopped, or playback dies with the server.
-            std::signal(SIGINT, handleStopSignal);
-            std::signal(SIGTERM, handleStopSignal);
-            if (!json)
-                std::printf("Serving the file from this process. Ctrl+C stops.\n");
-            while (!stopRequested)
-                waitUntil([&] { return stopRequested != 0; }, 3600000);
-            backend.stop();
-            waitUntil([&] { return !backend.playing() && !backend.paused(); }, 10000);
+        if (backend.servingFile() || backend.screenCasting())
+            stayAliveHosting("Serving the file from this process. Ctrl+C stops.");
+        return 0;
+    }
+
+    if (command == "cast-screen") {
+        if (!ensureTv())
+            return 1;
+        bool ok = false;
+        backend.castScreen();
+        if (!waitSignal(&Backend::castFinished, 60000, &ok) || !ok) {
+            std::fprintf(stderr, "The screen did not reach the TV: %s\n", qPrintable(backend.statusText()));
+            return 1;
         }
+        refresh();
+        report({{"screen", true}});
+        if (!backend.playing() && !backend.paused())
+            return 1;
+        stayAliveHosting("Casting the screen from this process. Ctrl+C stops.");
         return 0;
     }
 

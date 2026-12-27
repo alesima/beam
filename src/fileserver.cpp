@@ -49,11 +49,15 @@ bool FileServer::start(const QString &filePath, const QString &hostIp) {
 
 void FileServer::stop() {
     close();
-    for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
+    // Work on a copy and clear first: disconnecting a socket can report its
+    // disconnection straight back into the handler below, which takes the
+    // session out of the map — mutating the map under this loop.
+    const QMap<QTcpSocket *, Session *> sessions = m_sessions;
+    m_sessions.clear();
+    for (auto it = sessions.begin(); it != sessions.end(); ++it) {
         it.key()->disconnectFromHost();
         delete it.value();
     }
-    m_sessions.clear();
 }
 
 QString FileServer::url() const {
