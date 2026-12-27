@@ -1,47 +1,67 @@
 # Beam
 
-![Beam, ready to cast to a Samsung TV](docs/screenshot.png)
+![Beam, ready to cast a Stremio stream to a Samsung TV](docs/screenshot.png)
 
-Cast a stream to the TV on your network. Beam does one job: find the DLNA
-media renderer on your LAN and play a URL on it — typically a Stremio stream,
-which it detects from the VLC (or mpv) process Stremio launches, rewrites from
-`127.0.0.1` to this machine's LAN address, and sends to the TV.
+**Cast a stream to the TV on your network.**
+
+Beam is a small desktop app for one job: take the stream playing on this
+machine and play it on the TV — no Chromecast dongle, no HDMI cable across
+the room. It finds DLNA TVs on your LAN, detects the Stremio stream VLC is
+playing, and drives the TV's player (play, pause, resume, stop) from a
+keyboard-first window that follows your theme and language. The same work is
+available from the `beam` command line.
+
+## Why
+
+Stremio's own TV apps skip older sets (Samsung Tizen before 2019, for
+example), and its cast support dropped DLNA — the protocol those TVs speak.
+So a perfectly good TV on the same network ends up unreachable from the
+desktop. Beam fills that gap over plain DLNA AVTransport, the one language
+the TV already understands.
 
 ## How it works
 
-- **Find the TV.** SSDP multicast first; when the router blocks
-  client-to-client multicast (many do), Beam probes the subnet directly at
-  the description URL Samsung TVs serve (`http://<host>:9197/dmr`) and reads
-  its friendly name, model, and AVTransport control URL.
-- **Detect the stream.** Beam scans `/proc` for a VLC/mpv process carrying a
-  Stremio streaming-server URL (`http://127.0.0.1:11470/...`). Any other URL
-  can be pasted into the field instead.
-- **Cast.** Beam asks the server what it is sending (a HEAD request for its
-  Content-Type and DLNA content features — extensionless Stremio token URLs
-  need this), builds DIDL-Lite metadata naming that type, and calls
-  `SetAVTransportURI` + `Play`. Samsung's player rejects metadata wrapped in
-  CDATA with error 714, so the metadata goes out as escaped XML text.
-
-The TV downloads the stream from this machine, so your firewall must let the
-TV reach the streaming port. Restrict it to the TV's address:
-
-```bash
-sudo ufw allow from <tv-ip> to any port 11470 proto tcp
-```
+1. **Find the TV.** Beam sends an SSDP multicast search first. Many routers
+   block client-to-client multicast, so when nobody answers it probes the
+   subnet directly at the description URL Samsung TVs serve
+   (`http://<host>:9197/dmr`) and reads the friendly name, model, and
+   AVTransport control URL from there.
+2. **Detect the stream.** Beam scans `/proc` for a VLC or mpv process
+   carrying a Stremio streaming-server URL (`http://127.0.0.1:11470/...`).
+   Open the stream in an external player first and Beam picks it up on
+   start, or whenever you press **Detect from Stremio** (`Ctrl+D`). Any
+   other URL can be pasted into the field instead.
+3. **Cast.** The TV must download the stream from this machine, so Beam
+   rewrites `127.0.0.1` to this machine's LAN address. It first asks the
+   server what it is sending — a HEAD request for its Content-Type and DLNA
+   content features, which extensionless Stremio token URLs need — then
+   sends `SetAVTransportURI` + `Play` with DIDL-Lite metadata naming that
+   type. (Two Samsung quirks live here: metadata wrapped in CDATA is
+   answered with error 714, and a plain `video/mp4` declaration is answered
+   "not supported" — escaped XML text and the advertised profile name are
+   what the TV accepts.)
 
 Developed and tested against a Samsung UN43NU7100 (2018, Tizen). Any DLNA
-MediaRenderer should work; containers and codecs the TV cannot decode
-(MKV/HEVC/DTS on many sets) still come back as unsupported by the TV itself —
-pick a different stream in that case.
+MediaRenderer should work; containers and codecs the TV itself cannot decode
+(MKV/HEVC/DTS on many sets) still come back unsupported by the TV — pick a
+different stream in that case.
+
+## Requirements
+
+- A DLNA media renderer (TV) on the same network; no account anywhere.
+- For Stremio detection: Stremio's stream opened in VLC or mpv locally.
+- A firewall rule letting the TV reach this machine's streaming port,
+  restricted to the TV's address:
+
+  ```bash
+  sudo ufw allow from <tv-ip> to any port 11470 proto tcp
+  ```
 
 ## Usage
 
 1. Play something in Stremio and open it in an external player (VLC).
-2. Open Beam. It scans for the TV on start and detects the Stremio stream.
-3. **Cast** (or press `Space`). **Pause**/**Resume** and **Stop** drive the TV
-   from Beam afterwards.
-
-Any stream URL works too: paste it into the field and press Cast.
+2. Open Beam. It scans for the TV and detects the stream on start.
+3. Press **Cast** (or `Space`). Pause/resume and stop follow from there.
 
 ### Command line
 
@@ -69,16 +89,49 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
 
-## Build
+## Troubleshooting
 
-On Arch/Omarchy everything needed is already installed (`cmake`, a C++
-compiler, Qt 6 base/declarative/multimedia/svg/wayland modules, `ffmpeg`):
+- **"No TV found on this network."** The TV must be on and on the same
+  network (check its network status screen). Samsung TVs in deep standby
+  drop Wi-Fi; leave the TV on and press **Scan** again. If your router has
+  client isolation enabled, Beam cannot reach the TV at all — disable it or
+  it will never appear.
+- **"The TV returned error 714."** The TV rejected the stream's declared
+  type. Current Beam probes the server's real Content-Type; if you see this,
+  the stream server is not answering HEAD — file an issue with the stream's
+  container.
+- **The TV says the resource is not supported.** That is the TV's player
+  rejecting the file itself (codec/container it cannot decode), not the
+  cast. Choose another stream of the same title — MP4/H.264 with AAC is the
+  safest bet on older sets.
+- **"No Stremio stream is playing in VLC or mpv."** The stream must be open
+  in an external player (Stremio's internal player does not expose its URL).
+  Open it externally, then press **Detect from Stremio**.
+- **Playback starts then stops.** The TV downloads from this machine; keep
+  Stremio (and its streaming server) running while watching, and keep this
+  machine awake. Check the firewall rule above if the TV never connects.
+
+## Development
+
+On Arch/Omarchy everything needed is already present (`cmake`, a C++
+compiler, Qt 6 base/declarative/svg/wayland modules):
 
 ```bash
-./bin/build
-./bin/test
-cmake --install build --prefix ~/.local   # puts Beam in the app launcher
+./bin/build                       # cmake into build/
+./bin/test                        # build + run the test suite offscreen
+cmake --install build --prefix ~/.local   # install for this user (launcher)
 ```
+
+The logic lives in `src/backend.{h,cpp}` (discovery, stream detection, the
+DLNA calls, and the pure helpers for metadata/SOAP building); `src/Main.qml`
+is layout and keys only, and `src/main.cpp` carries the CLI. Tests drive the
+real window against a fake DLNA renderer, plus the theme/translator and the
+i18n catalogs (`en.json` is the source list; `da` and `pt` ship complete).
+
+Beam is packaged for Omarchy via
+[`omacom/omarchy-pkgs`](https://github.com/omacom/omarchy-pkgs) — the recipe
+in `pkgbuilds/beam` builds each `v*` release tarball, so new releases become
+package updates on their own.
 
 ## License
 
