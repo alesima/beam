@@ -6,9 +6,9 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: win
     width: 680
-    height: 640
+    height: 840
     minimumWidth: 560
-    minimumHeight: 500
+    minimumHeight: 540
     visible: true
     title: "Beam"
     color: theme.background
@@ -373,6 +373,90 @@ ApplicationWindow {
                     Layout.preferredWidth: 48
                     text: backend.volumeAvailable ? backend.volume.toLocaleString(Qt.locale(), 'f', 0) + "%" : "--%"
                     color: theme.colors.muted || theme.foreground
+                }
+            }
+
+            // The queue a playlist source became: the current item bold,
+            // every item playable now, movable, and removable — except the
+            // one on the TV, which stays until playback stops.
+            RowLayout {
+                Layout.fillWidth: true
+                visible: backend.queue.length > 0
+
+                Label {
+                    text: qsTr("Queue")
+                    font.bold: true
+                }
+            }
+
+            ListView {
+                objectName: "queueList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 132)
+                visible: backend.queue.length > 0
+                clip: true
+                model: backend.queue
+
+                delegate: Item {
+                    required property int index
+                    required property var modelData
+                    width: ListView.view ? ListView.view.width : 0
+                    height: 44
+
+                    RowLayout {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 12
+
+                        Label {
+                            Layout.preferredWidth: 32
+                            horizontalAlignment: Text.AlignRight
+                            text: index + 1
+                            color: theme.colors.muted || theme.foreground
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.label !== "" ? modelData.label : modelData.url
+                            color: index === backend.queueIndex ? theme.accent : theme.foreground
+                            font.bold: index === backend.queueIndex
+                            elide: Text.ElideRight
+                        }
+                        Button {
+                            objectName: "queuePlayButton"
+                            text: qsTr("Play")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            enabled: !backend.busy
+                                       && !(index === backend.queueIndex && (backend.playing || backend.paused))
+                            onClicked: backend.playQueueItem(index)
+                        }
+                        Button {
+                            objectName: "queueUpButton"
+                            text: qsTr("Up")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            enabled: !backend.busy && index > 0
+                            onClicked: backend.moveQueueItem(index, index - 1)
+                        }
+                        Button {
+                            objectName: "queueDownButton"
+                            text: qsTr("Down")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            enabled: !backend.busy && index < backend.queue.length - 1
+                            onClicked: backend.moveQueueItem(index, index + 1)
+                        }
+                        Button {
+                            objectName: "queueRemoveButton"
+                            text: qsTr("Remove")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            enabled: !backend.busy
+                                     && !(index === backend.queueIndex && (backend.playing || backend.paused))
+                            onClicked: backend.removeFromQueue(index)
+                        }
+                    }
                 }
             }
 
