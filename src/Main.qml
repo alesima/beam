@@ -6,9 +6,9 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: win
     width: 680
-    height: 460
+    height: 540
     minimumWidth: 560
-    minimumHeight: 380
+    minimumHeight: 460
     visible: true
     title: "Beam"
     color: theme.background
@@ -22,6 +22,18 @@ ApplicationWindow {
     // Single-key shortcuts give way while the URL field has the keyboard, or
     // typing stretches of text would fire them.
     readonly property bool typing: urlField.activeFocus
+
+    // The position labels are the one place a clock is drawn by hand; the
+    // backend speaks seconds, the window speaks h:mm:ss.
+    function formatTime(seconds) {
+        const total = Math.max(0, Math.floor(seconds));
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const secs = total % 60;
+        const mm = (minutes < 10 ? "0" : "") + minutes;
+        const ss = (secs < 10 ? "0" : "") + secs;
+        return hours > 0 ? hours + ":" + mm + ":" + ss : minutes + ":" + ss;
+    }
 
     onActiveChanged: backend.setMonitoring(active)
 
@@ -39,6 +51,11 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+D"; onActivated: backend.detectStream() }
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.scan() }
+    Shortcut {
+        sequence: "M"
+        enabled: !win.typing && backend.volumeAvailable && !backend.busy
+        onActivated: backend.setMuted(!backend.muted)
+    }
 
     Item {
         anchors.fill: parent
@@ -175,6 +192,97 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
             }
 
+            // The sliders are synced by hand, not bound: a bound value would
+            // fight the thumb while it is being dragged, and a poll landing
+            // mid-drag would snap it back. While pressed, the backend's word
+            // waits; on release, the slider's word goes to the TV.
+            Connections {
+                target: backend
+                function onPositionChanged() {
+                    if (!positionSlider.pressed)
+                        positionSlider.value = backend.positionSeconds;
+                }
+                function onVolumeChanged() {
+                    if (!volumeSlider.pressed)
+                        volumeSlider.value = backend.volume;
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                visible: backend.playing || backend.paused
+
+                Slider {
+                    id: positionSlider
+                    objectName: "positionSlider"
+                    Layout.fillWidth: true
+                    from: 0
+                    to: backend.durationSeconds
+                    // Dragging is offered only once the TV has accepted a
+                    // Seek; a TV that refuses (the Samsung UN43NU7100)
+                    // still shows its position here, thumb disabled.
+                    enabled: backend.seekSupported && backend.durationSeconds > 0 && !backend.busy
+                    focusPolicy: Qt.NoFocus
+                    onPressedChanged: {
+                        if (!pressed)
+                            backend.seekTo(Math.round(value));
+                    }
+                }
+                Label {
+                    objectName: "positionLabel"
+                    Layout.preferredWidth: 64
+                    text: positionSlider.pressed ? win.formatTime(positionSlider.value) : win.formatTime(backend.positionSeconds)
+                    horizontalAlignment: Text.AlignRight
+                }
+                Label {
+                    objectName: "durationLabel"
+                    Layout.preferredWidth: 72
+                    text: backend.durationSeconds > 0 ? win.formatTime(backend.durationSeconds) : "--:--"
+                    color: theme.colors.muted || theme.foreground
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                visible: backend.tvFound
+
+                Label {
+                    Layout.preferredWidth: 110
+                    text: qsTr("Volume")
+                    font.bold: true
+                }
+                Slider {
+                    id: volumeSlider
+                    objectName: "volumeSlider"
+                    Layout.fillWidth: true
+                    from: 0
+                    to: 100
+                    stepSize: 1
+                    enabled: backend.volumeAvailable
+                    focusPolicy: Qt.NoFocus
+                    onPressedChanged: {
+                        if (!pressed)
+                            backend.setVolume(Math.round(value));
+                    }
+                }
+                Button {
+                    objectName: "muteButton"
+                    text: backend.muted ? qsTr("Unmute") : qsTr("Mute")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: backend.volumeAvailable && !backend.busy
+                    onClicked: backend.setMuted(!backend.muted)
+                }
+                Label {
+                    objectName: "volumeLabel"
+                    Layout.preferredWidth: 48
+                    text: backend.volumeAvailable ? backend.volume.toLocaleString(Qt.locale(), 'f', 0) + "%" : "--%"
+                    color: theme.colors.muted || theme.foreground
+                }
+            }
+
             Item { Layout.fillHeight: true }
         }
     }
@@ -202,6 +310,7 @@ ApplicationWindow {
                     { keys: "Space", action: qsTr("Cast, or pause and resume") },
                     { keys: "Ctrl+D", action: qsTr("Detect the Stremio stream") },
                     { keys: "Ctrl+R", action: qsTr("Scan for TVs") },
+                    { keys: "M", action: qsTr("Mute or unmute") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
                 ]

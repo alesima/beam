@@ -44,7 +44,17 @@ const char *usageText =
     "  beam stop [--tv <url>] [--json]\n"
     "                                  Stop playback on the TV\n"
     "  beam status [--tv <url>] [--json]\n"
-    "                                  Report the TV's playback state\n"
+    "                                  Report the TV's playback state, position,\n"
+    "                                  duration and volume\n"
+    "  beam volume <0-100> [--tv <url>] [--json]\n"
+    "                                  Set the TV's volume\n"
+    "  beam mute [--tv <url>] [--json]\n"
+    "                                  Mute the TV\n"
+    "  beam unmute [--tv <url>] [--json]\n"
+    "                                  Unmute the TV\n"
+    "  beam seek <seconds|HH:MM:SS> [--tv <url>] [--json]\n"
+    "                                  Seek to a position (fails on TVs that\n"
+    "                                  refuse Seek, like the Samsung UN43NU7100)\n"
     "\n"
     "Exit code 0 means the command did its job; 1 means it could not.\n";
 
@@ -126,11 +136,49 @@ int runCli(Backend &backend, const QStringList &args) {
         QJsonObject object = extra;
         object["state"] = stateName();
         object["tv"] = backend.tvName();
+        object["positionSeconds"] = backend.positionSeconds();
+        object["durationSeconds"] = backend.durationSeconds();
+        object["seekSupported"] = backend.seekSupported();
+        if (backend.volumeAvailable()) {
+            object["volume"] = backend.volume();
+            object["muted"] = backend.muted();
+        }
         if (json)
             printJson(object);
-        else
+        else {
             std::printf("TV: %s (model %s)\nState: %s\n", qPrintable(backend.tvName()),
                         qPrintable(backend.tvModel()), qPrintable(stateName()));
+            if (backend.durationSeconds() > 0 || backend.positionSeconds() > 0)
+                std::printf("Position: %s / %s\nSeek: %s\n",
+                            qPrintable(Backend::secondsToHms(backend.positionSeconds())),
+                            qPrintable(Backend::secondsToHms(backend.durationSeconds())),
+                            backend.seekSupported() ? "supported" : "not supported");
+            if (backend.volumeAvailable())
+                std::printf("Volume: %d%s\n", backend.volume(), backend.muted() ? " (muted)" : "");
+        }
+    };
+    // Invokes a Backend action and waits for its actionFinished, connecting
+    // first because an action refused before any network call can finish
+    // synchronously, before a later connect would ever hear it.
+    auto invokeAndWait = [&](auto invoke) -> bool {
+        bool done = false;
+        bool ok = false;
+        const QMetaObject::Connection connection =
+            QObject::connect(&backend, &Backend::actionFinished, &backend, [&](bool value) {
+                ok = value;
+                done = true;
+            });
+        invoke();
+        const bool arrived = waitUntil([&] { return done; }, 15000);
+        QObject::disconnect(connection);
+        return arrived && ok;
+    };
+    auto firstArgument = [&]() {
+        for (int i = 2; i < args.size(); ++i) {
+            if (!args.at(i).startsWith('-') && !args.value(i - 1).startsWith('-'))
+                return args.at(i);
+        }
+        return QString();
     };
 
     if (command == "check") {
@@ -226,6 +274,53 @@ int runCli(Backend &backend, const QStringList &args) {
         refresh();
         report({});
         return stopped ? 0 : 1;
+    }
+
+    if (command == "volume") {
+        if (!ensureTv())
+            return 1;
+        bool numberOk = false;
+        const int percent = firstArgument().toInt(&numberOk);
+        if (!numberOk || percent < 0 || percent > 100) {
+            std::fprintf(stderr, "Volume must be a number from 0 to 100.\n");
+            return 1;
+        }
+        const bool done = invokeAndWait([&] { backend.setVolume(percent); });
+        refresh();
+        report({});
+        return done ? 0 : 1;
+    }
+
+    if (command == "mute" || command == "unmute") {
+        if (!ensureTv())
+            return 1;
+        const bool done = invokeAndWait([&] { backend.setMuted(command == "mute"); });
+        refresh();
+        report({});
+        return done ? 0 : 1;
+    }
+
+    if (command == "seek") {
+        if (!ensureTv())
+            return 1;
+        const QString target = firstArgument();
+        int seconds = -1;
+        if (target.contains(':')) {
+            seconds = Backend::hmsToSeconds(target);
+        } else {
+            bool numberOk = false;
+            const int value = target.toInt(&numberOk);
+            if (numberOk)
+                seconds = value;
+        }
+        if (seconds < 0) {
+            std::fprintf(stderr, "Seek needs seconds or HH:MM:SS.\n");
+            return 1;
+        }
+        const bool done = invokeAndWait([&] { backend.seekTo(seconds); });
+        refresh();
+        report({});
+        return done ? 0 : 1;
     }
 
     if (command == "status") {
