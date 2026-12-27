@@ -370,6 +370,18 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
 class BeamTests : public QObject {
     Q_OBJECT
 
+    // A cast's confirming refresh settles position and volume after the
+    // transport poll and only then clears its in-flight flag, so a poll
+    // hand-driven from a test before that chain lands would be dropped as
+    // a duplicate. The fake TV's position (754 s) is fetched inside that
+    // chain, just before its last volume request; waiting for it plus a
+    // beat lets the chain finish.
+    // (Hand-driven refreshState polls in the watchdog tests call this first.)
+    static void waitForCastRefreshToSettle(Backend &backend) {
+        QTRY_VERIFY_WITH_TIMEOUT(backend.positionSeconds() == 754, 8000);
+        QTest::qWait(100);
+    }
+
 private slots:
     void initTestCase() { QQuickStyle::setStyle("Material"); }
 
@@ -658,6 +670,7 @@ private slots:
         backend.cast();
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
         // Drive the state poll by hand from here, not by the 4 s timer.
+        waitForCastRefreshToSettle(backend);
         backend.setMonitoring(false);
         QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
 
@@ -683,6 +696,7 @@ private slots:
         backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
         backend.cast();
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
         backend.setMonitoring(false);
 
         // The user stops on purpose; a later STOPPED report is the tail of
@@ -707,6 +721,7 @@ private slots:
         backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
         backend.cast();
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
         backend.setMonitoring(false);
 
         tv.transportState = "STOPPED";
@@ -731,15 +746,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
         // The cast's own confirming refresh must land before the injected
         // failure, or it would be the one to consume it.
-        const int muteActions = tv.actions.count("GetMute");
-        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("GetTransportInfo"), 8000);
-        // The confirming refresh settles position and volume after the
-        // transport poll (GetPositionInfo, then GetVolume/GetMute) and only
-        // then clears its in-flight flag. Wait for that chain to reach its
-        // last request, or the hand-driven poll below is dropped as a
-        // duplicate of the still-running refresh and never fails.
-        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.count("GetMute") > muteActions, 8000);
-        QTest::qWait(100);
+        waitForCastRefreshToSettle(backend);
         backend.setMonitoring(false);
 
         // One poll goes unanswered (player closed, network blip) and the
@@ -762,6 +769,7 @@ private slots:
         backend.setSourceUrl("http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?");
         backend.cast();
         QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
         backend.setMonitoring(false);
         QCOMPARE(tv.actions.count("SetAVTransportURI"), 1);
 
