@@ -6,9 +6,9 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: win
     width: 680
-    height: 460
+    height: 600
     minimumWidth: 560
-    minimumHeight: 380
+    minimumHeight: 480
     visible: true
     title: "Beam"
     color: theme.background
@@ -39,6 +39,7 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+D"; onActivated: backend.detectStream() }
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.scan() }
+    Shortcut { sequence: "A"; enabled: !win.typing; onActivated: backend.autoCast = !backend.autoCast }
 
     Item {
         anchors.fill: parent
@@ -48,7 +49,7 @@ ApplicationWindow {
         ColumnLayout {
             anchors.fill: parent
             anchors.margins: 24
-            spacing: 16
+            spacing: 12
 
             Label {
                 text: qsTr("Cast to your TV")
@@ -73,9 +74,22 @@ ApplicationWindow {
                     text: qsTr("TV")
                     font.bold: true
                 }
+                ComboBox {
+                    objectName: "tvCombo"
+                    Layout.fillWidth: true
+                    visible: backend.knownTvs.length > 0
+                    enabled: !backend.busy && !backend.scanning && !backend.playing && !backend.paused
+                    model: backend.knownTvs
+                    textRole: "name"
+                    currentIndex: backend.selectedTvIndex
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onActivated: index => backend.selectKnownTv(index)
+                }
                 Label {
                     objectName: "tvName"
                     Layout.fillWidth: true
+                    visible: backend.knownTvs.length === 0
                     text: backend.tvFound ? backend.tvName : qsTr("Not found")
                     elide: Text.ElideRight
                 }
@@ -89,13 +103,24 @@ ApplicationWindow {
                 }
             }
 
-            Label {
-                Layout.fillWidth: true
+            RowLayout {
                 Layout.leftMargin: 122
-                visible: backend.tvModel !== ""
-                text: backend.tvModel
-                color: theme.colors.muted || theme.foreground
-                elide: Text.ElideRight
+                spacing: 12
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: backend.tvModel !== ""
+                    text: backend.tvModel
+                    color: theme.colors.muted || theme.foreground
+                    elide: Text.ElideRight
+                }
+                Label {
+                    objectName: "tvUnavailable"
+                    visible: backend.selectedTvUnavailable
+                    text: qsTr("Unavailable")
+                    color: theme.colors.red || theme.foreground
+                }
+                Item { Layout.fillWidth: true }
             }
 
             TextField {
@@ -133,6 +158,15 @@ ApplicationWindow {
                     color: theme.colors.muted || theme.foreground
                     elide: Text.ElideRight
                 }
+            }
+
+            CheckBox {
+                objectName: "autoCastToggle"
+                text: qsTr("Auto-cast new streams")
+                Material.roundedScale: theme.radius
+                focusPolicy: Qt.NoFocus
+                checked: backend.autoCast
+                onToggled: backend.autoCast = checked
             }
 
             RowLayout {
@@ -175,6 +209,68 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                visible: backend.recentSources.length > 0
+
+                Label {
+                    text: qsTr("Recent")
+                    font.bold: true
+                }
+                Item { Layout.fillWidth: true }
+                Button {
+                    objectName: "clearRecentsButton"
+                    text: qsTr("Clear")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: !backend.busy
+                    onClicked: backend.clearRecents()
+                }
+            }
+
+            ListView {
+                objectName: "recentList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 132)
+                visible: backend.recentSources.length > 0
+                clip: true
+                model: backend.recentSources
+
+                delegate: Item {
+                    required property int index
+                    required property var modelData
+                    width: ListView.view ? ListView.view.width : 0
+                    height: 44
+
+                    RowLayout {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 12
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.label !== "" ? modelData.label : modelData.url
+                            color: modelData.available ? theme.foreground : (theme.colors.muted || theme.foreground)
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            visible: !modelData.available
+                            text: qsTr("Unavailable")
+                            color: theme.colors.red || theme.foreground
+                        }
+                        Button {
+                            objectName: "recentCastButton"
+                            text: qsTr("Cast")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            enabled: modelData.available && !backend.busy
+                            onClicked: backend.castRecent(index)
+                        }
+                    }
+                }
+            }
+
             Item { Layout.fillHeight: true }
         }
     }
@@ -202,6 +298,7 @@ ApplicationWindow {
                     { keys: "Space", action: qsTr("Cast, or pause and resume") },
                     { keys: "Ctrl+D", action: qsTr("Detect the Stremio stream") },
                     { keys: "Ctrl+R", action: qsTr("Scan for TVs") },
+                    { keys: "A", action: qsTr("Turn auto-cast on or off") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
                 ]

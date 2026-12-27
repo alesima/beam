@@ -1,7 +1,9 @@
 #include "backend.h"
 
+#include "dbusmpriswatcher.h"
 #include "filepicker.h"
 #include "fileserver.h"
+#include "mpriswatcher.h"
 
 #include <QDir>
 #include <QProcess>
@@ -9,6 +11,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
+#include <QHostInfo>
 #include <QNetworkAccessManager>
 #include <QNetworkDatagram>
 #include <QNetworkInterface>
@@ -40,7 +43,22 @@ QString tagText(const QByteArray &xml, const QString &tag) {
 
 } // namespace
 
-Backend::Backend(FilePicker *picker, QObject *parent) : QObject(parent), m_picker(picker) {
+Backend::Backend(FilePicker *picker, QObject *parent, const QString &historyPath)
+    : Backend(picker, nullptr, parent, historyPath) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent)
+    : Backend(picker, watcher, parent, {}) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, const QString &historyPath)
+    : Backend(picker, watcher, nullptr, historyPath) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, const QString &historyPath)
+    : QObject(parent), m_picker(picker), m_history(historyPath) {
+    // No watcher handed in means Beam follows the players itself; the
+    // watcher only touches the bus from startWatching(), never here.
+    m_watcher = watcher ? watcher : new DbusMprisWatcher(this);
+    connect(m_watcher, &MprisWatcher::streamChanged, this,
+            [this](const QString &url, const QString &title) { applyDetectedStream(url, title, true); });
     m_server = new FileServer(this);
     if (m_picker) {
         connect(m_picker, &FilePicker::mediaSelected, this, [this](const QList<QUrl> &urls) {
@@ -112,12 +130,40 @@ Backend::Backend(FilePicker *picker, QObject *parent) : QObject(parent), m_picke
             }
         }
     });
+    // A saved TV is preselected at once, before any network check, so the
+    // window already names it on the first frame instead of after a scan.
+    if (!m_history.tvs().isEmpty()) {
+        const History::KnownTv &tv = m_history.tvs().first();
+        m_descriptionUrl = tv.descriptionUrl;
+        m_tvName = tv.name;
+        m_tvModel = tv.model;
+        m_tvFound = true;
+        m_state = State::Ready;
+    }
     refreshStatus();
 }
 
 void Backend::start() {
     detectStream();
+    if (selectedTvIndex() >= 0) {
+        // Check the saved TV directly first: when it answers there is no
+        // scan to wait for, and only a miss falls back to one.
+        verifySelectedTv(true);
+        return;
+    }
     scan();
+}
+
+void Backend::startWatching() {
+    if (m_watcher)
+        m_watcher->startWatching();
+}
+
+void Backend::setAutoCast(bool on) {
+    if (m_autoCast == on)
+        return;
+    m_autoCast = on;
+    emit autoCastChanged();
 }
 
 void Backend::setBusy(bool busy) {
@@ -148,7 +194,10 @@ void Backend::refreshStatus() {
         text = tr("Scanning for TVs…");
         break;
     case State::Ready:
-        text = m_tvFound ? tr("Ready: %1").arg(m_tvName) : tr("No TV found on this network.");
+        if (m_tvFound && selectedTvUnavailable())
+            text = tr("%1 is unavailable.").arg(m_tvName);
+        else
+            text = m_tvFound ? tr("Ready: %1").arg(m_tvName) : tr("No TV found on this network.");
         break;
     case State::Working:
         text = tr("Contacting the TV…");
@@ -181,6 +230,8 @@ void Backend::refreshStatus() {
             text = tr("The file picker is unavailable.");
         else if (m_errorCode == -12)
             text = tr("yt-dlp was not found. Install it to cast web pages.");
+        else if (m_errorCode == -14)
+            text = tr("That source is no longer available.");
         else if (m_errorCode == -20)
             text = tr("Automatic reconnect gave up.");
         else
@@ -211,6 +262,7 @@ void Backend::setDescriptionUrl(const QString &url) {
     if (m_tvName.isEmpty())
         m_tvName = url;
     emit tvChanged();
+    emit historyChanged();
 }
 
 void Backend::setSourceLabel(const QString &label) {
@@ -218,6 +270,88 @@ void Backend::setSourceLabel(const QString &label) {
         return;
     m_sourceLabel = label;
     emit sourceChanged();
+}
+
+QVariantList Backend::knownTvs() const {
+    QVariantList list;
+    for (const History::KnownTv &tv : m_history.tvs()) {
+        list.append(QVariantMap{{"name", tv.name},
+                                {"model", tv.model},
+                                {"descriptionUrl", tv.descriptionUrl},
+                                {"mdnsHost", tv.mdnsHost},
+                                {"available", m_tvAvailability.value(tv.descriptionUrl) == "available"},
+                                {"unavailable", m_tvAvailability.value(tv.descriptionUrl) == "unavailable"},
+                                {"selected", !m_descriptionUrl.isEmpty() && tv.descriptionUrl == m_descriptionUrl}});
+    }
+    return list;
+}
+
+QVariantList Backend::recentSources() const {
+    QVariantList list;
+    for (const History::RecentSource &source : m_history.sources()) {
+        list.append(QVariantMap{{"url", source.url},
+                                {"label", source.label},
+                                {"kind", source.kind},
+                                {"available", sourceAvailable(source)}});
+    }
+    return list;
+}
+
+int Backend::selectedTvIndex() const {
+    if (m_descriptionUrl.isEmpty())
+        return -1;
+    for (int i = 0; i < m_history.tvs().size(); ++i) {
+        if (m_history.tvs().at(i).descriptionUrl == m_descriptionUrl)
+            return i;
+    }
+    return -1;
+}
+
+bool Backend::selectedTvUnavailable() const {
+    return m_tvAvailability.value(m_descriptionUrl) == "unavailable";
+}
+
+bool Backend::sourceAvailable(const History::RecentSource &source) const {
+    if (source.kind == "file") {
+        const QString path = source.url.startsWith("file://") ? QUrl(source.url).toLocalFile() : source.url;
+        return QFileInfo::exists(path);
+    }
+    const QUrl url(source.url);
+    return url.isValid() && (url.scheme() == "http" || url.scheme() == "https");
+}
+
+void Backend::selectKnownTv(int index) {
+    if (index < 0 || index >= m_history.tvs().size() || m_playing || m_paused)
+        return;
+    const History::KnownTv tv = m_history.tvs().at(index);
+    m_descriptionUrl = tv.descriptionUrl;
+    m_controlUrl.clear();
+    m_tvName = tv.name;
+    m_tvModel = tv.model;
+    m_tvFound = true;
+    emit tvChanged();
+    emit historyChanged();
+    refreshStatus();
+    verifySelectedTv(false);
+}
+
+void Backend::castRecent(int index) {
+    if (index < 0 || index >= m_history.sources().size())
+        return;
+    const History::RecentSource source = m_history.sources().at(index);
+    if (!sourceAvailable(source)) {
+        setState(State::Error, -14);
+        emit castFinished(false);
+        return;
+    }
+    setSourceUrl(source.url);
+    setSourceLabel(source.label);
+    cast();
+}
+
+void Backend::clearRecents() {
+    m_history.clearSources();
+    emit historyChanged();
 }
 
 void Backend::setMonitoring(bool active) {
@@ -582,13 +716,77 @@ void Backend::fetchDescription(const QUrl &url, const std::function<void(bool)> 
             done(false);
             return;
         }
-        m_descriptionUrl = url.toString();
-        m_controlUrl = url.resolved(QUrl(control)).toString();
-        m_tvName = name;
-        m_tvModel = model;
-        m_tvFound = true;
-        emit tvChanged();
+        adoptDescription(url.toString(), name, model, control);
         done(true);
+    });
+}
+
+void Backend::adoptDescription(const QString &url, const QString &name, const QString &model,
+                               const QString &control) {
+    m_descriptionUrl = url;
+    m_controlUrl = QUrl(url).resolved(QUrl(control)).toString();
+    m_tvName = name;
+    m_tvModel = model;
+    m_tvFound = true;
+    m_tvAvailability[url] = "available";
+    m_history.upsertTv({name, model, url, History::mdnsHostFor(name, url)});
+    emit tvChanged();
+    emit historyChanged();
+    refreshStatus();
+}
+
+void Backend::markTvUnavailable(const QString &url) {
+    if (m_tvAvailability.value(url) == "unavailable")
+        return;
+    m_tvAvailability[url] = "unavailable";
+    emit historyChanged();
+    refreshStatus();
+}
+
+void Backend::verifySelectedTv(bool scanOnFailure) {
+    const QString url = m_descriptionUrl;
+    if (url.isEmpty()) {
+        if (scanOnFailure)
+            scan();
+        return;
+    }
+    fetchDescription(QUrl(url), [this, url, scanOnFailure](bool found) {
+        if (found) {
+            if (m_state != State::Playing && m_state != State::Paused)
+                setState(State::Ready);
+            return;
+        }
+        markTvUnavailable(url);
+        if (!scanOnFailure)
+            return;
+        // The saved address may be stale: try the TV's mDNS name before
+        // paying for a full scan, and let a found TV at the new address
+        // update the saved entry when it is adopted.
+        QString mdnsHost;
+        for (const History::KnownTv &tv : m_history.tvs()) {
+            if (tv.descriptionUrl == url)
+                mdnsHost = tv.mdnsHost;
+        }
+        if (mdnsHost.isEmpty() || mdnsHost == QUrl(url).host()) {
+            scan();
+            return;
+        }
+        QHostInfo::lookupHost(mdnsHost, this, [this, url](const QHostInfo &info) {
+            if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
+                scan();
+                return;
+            }
+            QUrl resolved(url);
+            resolved.setHost(info.addresses().first().toString());
+            fetchDescription(resolved, [this](bool ok) {
+                if (ok) {
+                    if (m_state != State::Playing && m_state != State::Paused)
+                        setState(State::Ready);
+                    return;
+                }
+                scan();
+            });
+        });
     });
 }
 
@@ -624,15 +822,23 @@ void Backend::finishScan(bool found) {
     m_scanInFlight = 0;
     m_scanQueue.clear();
     if (!found) {
-        m_tvFound = false;
-        m_tvName.clear();
-        m_tvModel.clear();
-        m_controlUrl.clear();
-        emit tvChanged();
+        if (selectedTvIndex() >= 0) {
+            // A saved TV that a scan cannot see stays selected and is marked
+            // unavailable, unless this session already reached it.
+            if (m_controlUrl.isEmpty())
+                m_tvAvailability[m_descriptionUrl] = "unavailable";
+            emit historyChanged();
+        } else {
+            m_tvFound = false;
+            m_tvName.clear();
+            m_tvModel.clear();
+            m_controlUrl.clear();
+            emit tvChanged();
+        }
     }
     emit scanningChanged();
     setState(State::Ready);
-    emit scanFinished();
+    emit scanFinished(found);
 }
 
 void Backend::probeHosts() {
@@ -656,12 +862,7 @@ void Backend::probeHosts() {
             if (m_scanning && ok) {
                 QString name, model, control;
                 if (parseDescription(body, &name, &model, &control)) {
-                    m_descriptionUrl = "http://" + host + ":9197/dmr";
-                    m_controlUrl = QUrl(m_descriptionUrl).resolved(QUrl(control)).toString();
-                    m_tvName = name;
-                    m_tvModel = model;
-                    m_tvFound = true;
-                    emit tvChanged();
+                    adoptDescription("http://" + host + ":9197/dmr", name, model, control);
                     finishScan(true);
                     return;
                 }
@@ -681,29 +882,84 @@ void Backend::probeHosts() {
 // --- stream detection -------------------------------------------------------
 
 void Backend::detectStream() {
-    const QString source = detectStreamInProc(QStringLiteral("/proc"));
-    m_detectedSource = source;
+    // Following the players from here on: what they report next lands
+    // through the watcher without another press, and what they are already
+    // playing is their current stream. The /proc scan is the fallback for a
+    // player with no MPRIS presence on the bus.
+    startWatching();
+    QString source = m_watcher ? m_watcher->currentUrl() : QString();
+    const QString title = m_watcher ? m_watcher->currentTitle() : QString();
+    if (source.isEmpty())
+        source = detectStreamInProc(QStringLiteral("/proc"));
     if (source.isEmpty()) {
+        m_detectedSource.clear();
         m_streamDetected = false;
         m_sourceLabel.clear();
         emit sourceChanged();
         setState(State::Error, -3);
         return;
     }
-    if (!source.startsWith("http")) {
-        // A local file (or a playlist VLC resolved for us): serve it here so
-        // the TV can reach it, exactly like a Stremio localhost stream.
-        if (serveFile(source)) {
-            m_streamDetected = true;
+    applyDetectedStream(source, title, false);
+}
+
+bool Backend::applyDetectedStream(const QString &rawSource, const QString &title, bool allowAutoCast) {
+    QString source = rawSource.trimmed();
+    if (source.startsWith(QStringLiteral("file://"))) {
+        // MPRIS reports local media as a file URL; from here it is a path,
+        // served like one the /proc scan found.
+        source = QUrl(source).toLocalFile();
+        if (source.isEmpty())
+            return false;
+    }
+    if (source.isEmpty())
+        return false;
+
+    const bool isHttp = source.startsWith("http");
+    const QString shownTitle = title.simplified();
+    if (source == m_detectedSource) {
+        // The player re-announcing the stream already showing changes
+        // nothing beyond learning what it calls it.
+        if (isHttp && !shownTitle.isEmpty() && shownTitle != m_sourceLabel) {
+            m_sourceLabel = shownTitle;
             emit sourceChanged();
         }
-        return;
+        return false;
     }
-    setSourceUrl(source);
-    const QString fileName = QFileInfo(QUrl(source).path()).fileName();
-    m_sourceLabel = fileName.contains('.') ? fileName : QString();
-    m_streamDetected = true;
-    emit sourceChanged();
+    if (isHttp && m_streamDetected && source == m_sourceUrl) {
+        // Already the source, typed in or detected: remember it as the
+        // detected stream so the next switch counts as new, and leave what
+        // is showing (and possibly playing) alone.
+        m_detectedSource = source;
+        return false;
+    }
+
+    if (!isHttp) {
+        // A local file (or a playlist VLC resolved for us): serve it here so
+        // the TV can reach it, exactly like a Stremio localhost stream. On
+        // failure serveFile has set the error state; m_detectedSource stays
+        // unset so the next report can adopt it.
+        if (!serveFile(source))
+            return false;
+        m_detectedSource = source;
+        m_streamDetected = true;
+        emit sourceChanged();
+    } else {
+        setSourceUrl(source);
+        const QString fileName = QFileInfo(QUrl(source).path()).fileName();
+        m_sourceLabel = !shownTitle.isEmpty() ? shownTitle
+                                              : (fileName.contains('.') ? fileName : QString());
+        m_streamDetected = true;
+        m_detectedSource = source;
+        emit sourceChanged();
+    }
+
+    if (m_state == State::Error && m_errorCode == -3)
+        // A stream is playing after all; the "no stream" complaint is stale.
+        setState(State::Ready);
+
+    if (allowAutoCast && m_autoCast && m_tvFound && !m_busy && !m_scanning)
+        cast();
+    return true;
 }
 
 bool Backend::servingFile() const {
@@ -719,6 +975,7 @@ bool Backend::serveFile(const QString &path) {
         setState(State::Error, 0);
         return false;
     }
+    m_servedFilePath = path;
     setSourceUrl(m_server->url());
     m_sourceLabel = QFileInfo(path).fileName();
     emit sourceChanged();
@@ -781,6 +1038,33 @@ void Backend::resolveWebPage(const QUrl &pageUrl) {
 
 // --- transport ----------------------------------------------------------------
 
+void Backend::captureCastSource() {
+    // Remember what the user asked to cast, before serving a file rewrites
+    // the URL to Beam's own server or yt-dlp resolves a web page to a direct
+    // stream. The entry only reaches the recent list when Play succeeds.
+    m_pendingSource = {};
+    if (!m_servedFilePath.isEmpty() && servingFile() && m_sourceUrl == m_server->url()) {
+        m_pendingSource = {m_servedFilePath, QFileInfo(m_servedFilePath).fileName(), "file"};
+        return;
+    }
+    if (m_sourceUrl.startsWith("file://")) {
+        const QString path = QUrl(m_sourceUrl).toLocalFile();
+        m_pendingSource = {path, QFileInfo(path).fileName(), "file"};
+        return;
+    }
+    if (m_sourceUrl.startsWith('/')) {
+        m_pendingSource = {m_sourceUrl, QFileInfo(m_sourceUrl).fileName(), "file"};
+        return;
+    }
+    QString label = m_sourceLabel;
+    if (label.isEmpty()) {
+        const QString fileName = QFileInfo(QUrl(m_sourceUrl).path()).fileName();
+        if (fileName.contains('.'))
+            label = fileName;
+    }
+    m_pendingSource = {m_sourceUrl, label, "url"};
+}
+
 void Backend::cast() {
     if (m_busy)
         return;
@@ -788,19 +1072,23 @@ void Backend::cast() {
         setState(State::Error, -1);
         return;
     }
+    captureCastSource();
     if (m_sourceUrl.startsWith("file://")) {
         if (!serveFile(QUrl(m_sourceUrl).toLocalFile())) {
+            m_pendingSource = {};
             emit castFinished(false);
             return;
         }
     } else if (m_sourceUrl.startsWith('/') && QFileInfo::exists(m_sourceUrl)) {
         if (!serveFile(m_sourceUrl)) {
+            m_pendingSource = {};
             emit castFinished(false);
             return;
         }
     }
     const QUrl source(m_sourceUrl);
     if (!source.isValid() || (!source.scheme().startsWith("http"))) {
+        m_pendingSource = {};
         setState(State::Error, -2);
         return;
     }
@@ -816,6 +1104,8 @@ void Backend::cast() {
     if (m_controlUrl.isEmpty()) {
         fetchDescription(QUrl(m_descriptionUrl), [this](bool found) {
             if (!found) {
+                markTvUnavailable(m_descriptionUrl);
+                m_pendingSource = {};
                 setBusy(false);
                 setState(State::Error, 0);
                 emit castFinished(false);
@@ -887,6 +1177,11 @@ void Backend::playTransport(int retriesLeft) {
                      m_replayInProgress = false;
                      m_sessionActive = true;
                      m_manualStop = false;
+                     if (!m_pendingSource.url.isEmpty()) {
+                         m_history.addSource(m_pendingSource);
+                         m_pendingSource = {};
+                         emit historyChanged();
+                     }
                      setBusy(false);
                      m_playing = true;
                      m_paused = false;

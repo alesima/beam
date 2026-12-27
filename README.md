@@ -26,12 +26,15 @@ the TV already understands.
    subnet directly at the description URL Samsung TVs serve
    (`http://<host>:9197/dmr`) and reads the friendly name, model, and
    AVTransport control URL from there.
-2. **Detect the stream.** Beam scans `/proc` for a VLC or mpv process
-   carrying media — a Stremio streaming-server URL
-   (`http://127.0.0.1:11470/...`), any other HTTP stream, a local file, or a
-   playlist whose first entry is taken. Open the media in an external player
-   first and Beam picks it up on start, or whenever you press **Detect from
-   Stremio**. Any other direct URL can be pasted into the field instead, a
+2. **Detect the stream.** Beam follows VLC and mpv over MPRIS
+   (`org.mpris.MediaPlayer2`) on the session bus: the stream the player is on
+   appears here on start, and switching episode, tab, or stream in the player
+   updates the source immediately — no click, no polling. The **Detect from
+   Stremio** button (and a `/proc` scan of the player's command line) remains
+   as the fallback for a player with no MPRIS presence, and finds the same
+   media: a Stremio streaming-server URL (`http://127.0.0.1:11470/...`), any
+   other HTTP stream, a local file, or a playlist whose first entry is taken.
+   Any other direct URL can be pasted into the field instead, a
    local file can be picked with **Cast a file…** (Beam serves it itself),
    and a web page URL (YouTube and friends) is resolved to its direct stream
    with `yt-dlp` before casting.
@@ -49,6 +52,14 @@ the TV already understands.
    for the same stream up to three times with backoff, showing
    "Reconnecting in …" meanwhile. Pressing **Stop** ends the session, and
    the watchdog never revives a stop you asked for.
+4. **Skip the ritual next time.** Beam remembers the TVs it has found and
+   the last 10 sources it successfully cast (URLs and files) in
+   `history.json` in its app data folder (`~/.local/share/beam`). A known
+   TV is preselected on open and checked directly at its saved address —
+   by its mDNS name, then by scan, when the address stops answering — and
+   the **Recent** list recasts a source with one click. **Clear** empties
+   the list; a TV that no longer answers or a file that is gone stays listed
+   marked unavailable.
 
 Developed and tested against a Samsung UN43NU7100 (2018, Tizen). Any DLNA
 MediaRenderer should work; containers and codecs the TV itself cannot decode
@@ -70,8 +81,16 @@ different stream in that case.
 ## Usage
 
 1. Play something in Stremio and open it in an external player (VLC).
-2. Open Beam. It scans for the TV and detects the stream on start.
+2. Open Beam. It selects a TV it already knows, when there is one, and
+   detects the stream on start.
 3. Press **Cast** (or `Space`). Pause/resume and stop follow from there.
+   To cast something from last time instead, press **Cast** beside it under
+   **Recent**.
+
+Beam keeps following the player while it is open: pick the next episode in
+VLC and the source here changes with it. Tick **Auto-cast new streams** (or
+press `A`) and each new stream is cast to the TV as soon as the player
+switches to it.
 
 ### Command line
 
@@ -96,6 +115,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `Space` | Cast, or pause and resume |
 | `Ctrl+D` | Detect the Stremio stream |
 | `Ctrl+R` | Scan for TVs |
+| `A` | Turn auto-cast on or off |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
 
@@ -115,8 +135,13 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   cast. Choose another stream of the same title — MP4/H.264 with AAC is the
   safest bet on older sets.
 - **"No Stremio stream is playing in VLC or mpv."** The stream must be open
-  in an external player (Stremio's internal player does not expose its URL).
-  Open it externally, then press **Detect from Stremio**.
+  in an external player (Stremio's internal player exposes its URL neither
+  over MPRIS nor in the process list). Open it externally; Beam picks it up
+  as the player reports it, or press **Detect from Stremio**.
+- **A saved TV shows as unavailable.** It did not answer at its saved
+  address or its mDNS name. Turn it on, confirm it is on the same network,
+  and press **Scan**; a TV found again at a new address updates its saved
+  entry.
 - **Playback starts then stops.** The TV downloads from this machine; keep
   Stremio (and its streaming server) running while watching, and keep this
   machine awake. Check the firewall rule above if the TV never connects.
@@ -133,7 +158,10 @@ cmake --install build --prefix ~/.local   # install for this user (launcher)
 ```
 
 The logic lives in `src/backend.{h,cpp}` (discovery, stream detection, the
-DLNA calls, and the pure helpers for metadata/SOAP building); `src/Main.qml`
+DLNA calls, and the pure helpers for metadata/SOAP building), with
+`src/dbusmpriswatcher.{h,cpp}` following VLC/mpv over MPRIS behind the
+`src/mpriswatcher.h` seam tests fake, and `src/history.{h,cpp}` (saved TVs
+and recent sources, one JSON file saved atomically); `src/Main.qml`
 is layout and keys only, and `src/main.cpp` carries the CLI. Tests drive the
 real window against a fake DLNA renderer, plus the theme/translator and the
 i18n catalogs (`en.json` is the source list; `da` and `pt` ship complete).
