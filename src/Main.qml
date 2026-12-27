@@ -168,10 +168,25 @@ ApplicationWindow {
                     focusPolicy: Qt.NoFocus
                     onClicked: backend.castFile()
                 }
+                Button {
+                    objectName: "screenButton"
+                    text: qsTr("Cast screen…")
+                    Material.roundedScale: theme.radius
+                    focusPolicy: Qt.NoFocus
+                    enabled: backend.tvFound && !backend.busy && !backend.screenCasting
+                    onClicked: backend.castScreen()
+                }
                 Label {
                     Layout.fillWidth: true
                     visible: backend.streamDetected
                     text: backend.sourceLabel !== "" ? backend.sourceLabel : qsTr("Stremio stream")
+                    color: theme.colors.muted || theme.foreground
+                    elide: Text.ElideRight
+                }
+                Label {
+                    objectName: "screenLabel"
+                    visible: backend.screenCasting
+                    text: qsTr("Screen cast")
                     color: theme.colors.muted || theme.foreground
                     elide: Text.ElideRight
                 }

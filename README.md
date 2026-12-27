@@ -9,7 +9,8 @@ machine and play it on the TV — no Chromecast dongle, no HDMI cable across
 the room. It finds DLNA TVs on your LAN, detects the Stremio stream VLC is
 playing, and drives the TV's player (play, pause, resume, stop, volume, mute,
 and seek where the TV allows it) from a keyboard-first window that follows
-your theme and language. The same work is available from the `beam` command
+your theme and language. It can also mirror this machine's screen to the TV
+as a live stream. The same work is available from the `beam` command
 line.
 
 ## Why
@@ -66,6 +67,15 @@ the TV already understands.
    the **Recent** list recasts a source with one click. **Clear** empties
    the list; a TV that no longer answers or a file that is gone stays listed
    marked unavailable.
+5. **Cast the screen.** **Cast screen…** asks the XDG desktop portal which
+   screen or window to share (its screencast dialog), reads that PipeWire
+   stream with GStreamer's `pipewiresrc`, encodes it with libx264 at
+   zerolatency (30 fps, a keyframe a second) into a continuous MPEG-TS
+   stream, and serves it to the TV from the same port file casts use.
+   ffmpeg has no PipeWire input device, so GStreamer is the bridge from
+   the portal's node to the encoder; the codec is libx264 either way.
+   Portal or encoder failures are reported in the window and end the cast
+   without touching anything else.
 
 Developed and tested against a Samsung UN43NU7100 (2018, Tizen). Any DLNA
 MediaRenderer should work; containers and codecs the TV itself cannot decode
@@ -77,6 +87,9 @@ pick a different stream.
 
 - A DLNA media renderer (TV) on the same network; no account anywhere.
 - For Stremio detection: Stremio's stream opened in VLC or mpv locally.
+- For screen casts: `xdg-desktop-portal` with a screencast backend (the
+  Hyprland one on Wayland) and `gst-launch-1.0` with the PipeWire, x264
+  and MPEG-TS plugins (`pipewiresrc`, `x264enc`, `mpegtsmux`).
 - `ffmpeg` (and `ffprobe`, for conversion progress) only when you use
   **Convert to MP4** on a stream the TV rejects.
 - A firewall rule letting the TV reach this machine's streaming port,
@@ -84,12 +97,16 @@ pick a different stream.
 
   ```bash
   sudo ufw allow from <tv-ip> to any port 11470 proto tcp   # Stremio server
-  sudo ufw allow from <tv-ip> to any port 18081 proto tcp   # Beam file casts
+  sudo ufw allow from <tv-ip> to any port 18081 proto tcp   # Beam file casts and screen casts
   ```
 
 ## Usage
 
 1. Play something in Stremio and open it in an external player (VLC).
+   To mirror the screen instead — any app, a presentation, a browser tab —
+   press **Cast screen…**, pick the screen or window in the portal's
+   dialog, and the TV shows it live a second or so behind. **Stop** ends
+   the capture and the serving with it.
 2. Open Beam. It selects a TV it already knows, when there is one, and
    detects the stream on start.
 3. Press **Cast** (or `Space`). Pause/resume and stop follow from there,
@@ -109,6 +126,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | `beam check` | Scan for a DLNA TV; exit 1 when none answers |
 | `beam source` | Print the Stremio stream VLC is playing |
 | `beam cast <url> [--convert]` | Play a URL on the TV (detects the stream when omitted); `--convert` transcodes a format-rejected stream to MP4 with ffmpeg first |
+| `beam cast-screen` | Cast the screen to the TV (portal picker; Ctrl+C stops) |
 | `beam pause` | Pause or resume playback |
 | `beam stop` | Stop playback |
 | `beam status` | Report the TV's playback state, position, duration and volume |
@@ -165,6 +183,12 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 - **Playback starts then stops.** The TV downloads from this machine; keep
   Stremio (and its streaming server) running while watching, and keep this
   machine awake. Check the firewall rule above if the TV never connects.
+- **"Screen capture is unavailable or failed."** The screencast portal or
+  the GStreamer pipeline could not start. Check that `xdg-desktop-portal`
+  has a screencast backend for your session (Hyprland's on Wayland) and
+  that `gst-launch-1.0` has the `pipewiresrc`, `x264enc` and `mpegtsmux`
+  elements (`gst-inspect-1.0 pipewiresrc`). Cancelling the portal's dialog
+  instead reports "Screen cast cancelled." and leaves everything stopped.
 
 ## Development
 
@@ -180,7 +204,11 @@ cmake --install build --prefix ~/.local   # install for this user (launcher)
 The logic lives in `src/backend.{h,cpp}` (discovery, stream detection, the
 DLNA calls, and the pure helpers for metadata/SOAP building), with
 `src/dbusmpriswatcher.{h,cpp}` following VLC/mpv over MPRIS behind the
-`src/mpriswatcher.h` seam tests fake, and `src/history.{h,cpp}` (saved TVs
+`src/mpriswatcher.h` seam tests fake, screen casts split across
+`src/portalscreencapturer.{h,cpp}` (the portal picker, behind
+`src/screencapturer.h`), `src/gstscreenencoder.{h,cpp}` (the encoding
+pipeline, behind `src/screenencoder.h`) and `src/liveserver.{h,cpp}`
+(serving the live TS), and `src/history.{h,cpp}` (saved TVs
 and recent sources, one JSON file saved atomically), and
 `src/ffmpegtranscoder.{h,cpp}` behind the `src/transcoder.h` seam (the
 ffmpeg conversion a codec rejection offers); `src/Main.qml`

@@ -4,7 +4,12 @@
 #include "ffmpegtranscoder.h"
 #include "filepicker.h"
 #include "fileserver.h"
+#include "gstscreenencoder.h"
+#include "liveserver.h"
 #include "mpriswatcher.h"
+#include "portalscreencapturer.h"
+#include "screencapturer.h"
+#include "screenencoder.h"
 #include "transcoder.h"
 
 #include <QDir>
@@ -47,25 +52,54 @@ QString tagText(const QByteArray &xml, const QString &tag) {
 } // namespace
 
 Backend::Backend(FilePicker *picker, QObject *parent, const QString &historyPath)
-    : Backend(picker, nullptr, nullptr, parent, historyPath) {}
+    : Backend(picker, nullptr, nullptr, nullptr, nullptr, parent, historyPath) {}
 
 Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent)
-    : Backend(picker, watcher, nullptr, parent, {}) {}
+    : Backend(picker, watcher, nullptr, nullptr, nullptr, parent, {}) {}
 
 Backend::Backend(FilePicker *picker, MprisWatcher *watcher, const QString &historyPath)
-    : Backend(picker, watcher, nullptr, nullptr, historyPath) {}
+    : Backend(picker, watcher, nullptr, nullptr, nullptr, nullptr, historyPath) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capturer, ScreenEncoder *encoder,
+                 const QString &historyPath)
+    : Backend(picker, watcher, capturer, encoder, nullptr, nullptr, historyPath) {}
 
 Backend::Backend(FilePicker *picker, MprisWatcher *watcher, Transcoder *transcoder, const QString &historyPath)
-    : Backend(picker, watcher, transcoder, nullptr, historyPath) {}
+    : Backend(picker, watcher, nullptr, nullptr, transcoder, nullptr, historyPath) {}
 
-Backend::Backend(FilePicker *picker, MprisWatcher *watcher, Transcoder *transcoder, QObject *parent,
-                 const QString &historyPath)
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capturer, ScreenEncoder *encoder,
+                 Transcoder *transcoder, QObject *parent, const QString &historyPath)
     : QObject(parent), m_picker(picker), m_history(historyPath) {
     // No watcher handed in means Beam follows the players itself; the
-    // watcher only touches the bus from startWatching(), never here.
+    // watcher only touches the bus from startWatching(), never here. The
+    // same goes for the screen seams: no capturer or encoder handed in
+    // means the portal and GStreamer, and neither touches anything until a
+    // cast-screen press asks.
     m_watcher = watcher ? watcher : new DbusMprisWatcher(this);
     connect(m_watcher, &MprisWatcher::streamChanged, this,
             [this](const QString &url, const QString &title) { applyDetectedStream(url, title, true); });
+    m_capturer = capturer ? capturer : new PortalScreenCapturer(this);
+    m_encoder = encoder ? encoder : new GstScreenEncoder(this);
+    m_liveServer = new LiveServer(this);
+    connect(m_capturer, &ScreenCapturer::screenSelected, this,
+            [this](quint32 nodeId) { if (m_screenPending) startLiveCast(nodeId); });
+    connect(m_capturer, &ScreenCapturer::failed, this,
+            [this](const QString &) { if (m_screenPending || m_screenCasting) failScreenCast(-24); });
+    connect(m_capturer, &ScreenCapturer::cancelled, this,
+            [this] { if (m_screenPending || m_screenCasting) failScreenCast(-21); });
+    connect(m_encoder, &ScreenEncoder::started, this, [this] {
+        m_captureActive = true;
+        if (!m_screenPending || !m_screenCasting)
+            return;
+        // The encoder is running, so the live URL is worth casting: clear
+        // the picker's busy so cast() takes it from here.
+        setBusy(false);
+        cast();
+    });
+    connect(m_encoder, &ScreenEncoder::dataReady, this,
+            [this](const QByteArray &data) { if (m_captureActive) m_liveServer->feed(data); });
+    connect(m_encoder, &ScreenEncoder::failed, this,
+            [this](const QString &) { if (m_screenPending || m_screenCasting) failScreenCast(-24); });
     m_transcoder = transcoder ? transcoder : new FfmpegTranscoder(this);
     connect(m_transcoder, &Transcoder::progressChanged, this, [this](int percent) {
         if (m_converting)
@@ -159,6 +193,9 @@ Backend::Backend(FilePicker *picker, MprisWatcher *watcher, Transcoder *transcod
 }
 
 Backend::~Backend() {
+    // A window closed mid screen cast must not leave an encoder, a server
+    // or a portal session behind on the machine.
+    teardownScreenCast();
     if (m_transcoder) {
         // Disconnect first: a cancelled conversion's finished() must not
         // run the completion path against a half-destroyed Backend.
@@ -227,6 +264,9 @@ void Backend::refreshStatus() {
     case State::Working:
         text = tr("Contacting the TV…");
         break;
+    case State::SelectingScreen:
+        text = tr("Select a screen to cast…");
+        break;
     case State::Playing:
         text = tr("Playing on %1").arg(m_tvName);
         break;
@@ -263,10 +303,14 @@ void Backend::refreshStatus() {
             text = tr("That source is no longer available.");
         else if (m_errorCode == -20)
             text = tr("Automatic reconnect gave up.");
+        else if (m_errorCode == -21)
+            text = tr("Screen cast cancelled.");
         else if (m_errorCode == -22)
             text = tr("Conversion to MP4 failed.");
         else if (m_errorCode == -23)
             text = tr("ffmpeg was not found. Install it to convert this stream.");
+        else if (m_errorCode == -24)
+            text = tr("Screen capture is unavailable or failed.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -429,6 +473,7 @@ void Backend::scheduleReconnect() {
         m_sessionActive = false;
         m_watchdogAttempts = 0;
         setReconnecting(false);
+        teardownScreenCast();
         setState(State::Error, -20);
         return;
     }
@@ -1105,6 +1150,10 @@ bool Backend::serveFile(const QString &path) {
         setState(State::Error, 0);
         return false;
     }
+    // A file takes the stable port and the TV from a screen cast: end the
+    // capture first, so nothing is left feeding a stream nobody plays.
+    if (m_screenCasting)
+        teardownScreenCast();
     if (!m_server->start(path, lanIpv4())) {
         setState(State::Error, 0);
         return false;
@@ -1122,6 +1171,99 @@ void Backend::castFile() {
         return;
     }
     m_picker->openMedia();
+}
+
+// --- screen cast --------------------------------------------------------------
+
+void Backend::castScreen() {
+    if (m_busy || m_screenCasting)
+        return;
+    if (m_descriptionUrl.isEmpty()) {
+        setState(State::Error, -1);
+        return;
+    }
+    if (!m_capturer || !m_encoder) {
+        setState(State::Error, -24);
+        return;
+    }
+    m_screenPending = true;
+    setBusy(true);
+    setState(State::SelectingScreen);
+    m_capturer->requestScreen();
+}
+
+void Backend::startLiveCast(quint32 pipewireNodeId) {
+    // The file server gives up the stable port first; an ephemeral one
+    // would still work, but the TV's firewall rule names 18081.
+    m_server->stop();
+    m_servedFilePath.clear();
+    if (!m_liveServer->start(lanIpv4())) {
+        failScreenCast(-24);
+        return;
+    }
+    m_liveUrl = m_liveServer->url();
+    setScreenCasting(true);
+    m_captureActive = false;
+    setSourceUrl(m_liveUrl);
+    m_sourceLabel = tr("Screen cast");
+    emit sourceChanged();
+    // Last: started() casts the live URL, and a failed() settles it as an
+    // error. Both can fire synchronously in tests; the members above are
+    // what they read.
+    m_encoder->start(pipewireNodeId);
+}
+
+void Backend::teardownScreenCast() {
+    m_captureActive = false;
+    m_screenPending = false;
+    if (m_encoder)
+        m_encoder->stop();
+    if (m_liveServer)
+        m_liveServer->stop();
+    if (m_capturer)
+        m_capturer->releaseScreen();
+    setScreenCasting(false);
+}
+
+void Backend::failScreenCast(int errorCode) {
+    const bool wasPending = m_screenPending;
+    teardownScreenCast();
+    // The stream is gone whatever the TV still believes: closing the live
+    // server ends its download, and the session must not be revived by the
+    // watchdog replaying a dead URL.
+    m_sessionActive = false;
+    m_watchdogTimer->stop();
+    setReconnecting(false);
+    if (m_playing || m_paused) {
+        m_playing = false;
+        m_paused = false;
+        emit playbackChanged();
+    }
+    setBusy(false);
+    setState(State::Error, errorCode);
+    if (wasPending)
+        emit castFinished(false);
+}
+
+bool Backend::abortCastIfScreenDead() {
+    if (!m_screenCasting || m_captureActive)
+        return false;
+    if (m_replayInProgress) {
+        reconnectFailed();
+    } else {
+        setBusy(false);
+        teardownScreenCast();
+        setState(State::Error, -24);
+    }
+    emit castFinished(false);
+    return true;
+}
+
+void Backend::setScreenCasting(bool casting) {
+    if (m_screenCasting == casting)
+        return;
+    m_screenCasting = casting;
+    emit screenCastingChanged();
 }
 
 void Backend::resolveWebPage(const QUrl &pageUrl) {
@@ -1173,6 +1315,12 @@ void Backend::resolveWebPage(const QUrl &pageUrl) {
 // --- transport ----------------------------------------------------------------
 
 History::RecentSource Backend::snapshotSource() const {
+    if (m_screenCasting) {
+        // A live screen URL belongs to this cast only: recents would keep a
+        // link whose stream ends with the cast, and converting it cannot
+        // outlive the capture either.
+        return {};
+    }
     // A converted cast is served from a temp MP4 Beam made; what the user
     // asked for, and what history should remember, is still the original.
     if (!m_convertOutput.isEmpty() && !m_convertSource.url.isEmpty() && m_servedFilePath == m_convertOutput
@@ -1359,6 +1507,12 @@ void Backend::onConversionFinished(bool ok) {
 void Backend::cast() {
     if (m_busy)
         return;
+    if (m_screenCasting && m_sourceUrl != m_liveUrl)
+        // Casting something that is not the live screen takes the TV (and
+        // the stable port) over: end the capture cleanly first. The cast
+        // the encoder's started() drives has the live URL as its source,
+        // so it never lands here.
+        teardownScreenCast();
     if (m_descriptionUrl.isEmpty()) {
         setState(State::Error, -1);
         return;
@@ -1399,6 +1553,7 @@ void Backend::cast() {
             if (!found) {
                 markTvUnavailable(m_descriptionUrl);
                 m_pendingSource = {};
+                teardownScreenCast();
                 setBusy(false);
                 setState(State::Error, 0);
                 emit castFinished(false);
@@ -1435,6 +1590,8 @@ void Backend::startCast() {
     const QUrl url(rewriteLocalhost(QUrl(m_sourceUrl), lanIpv4()));
     const QString title = m_sourceLabel.isEmpty() ? QFileInfo(url.path()).fileName() : m_sourceLabel;
     probeMime(url, [this, url, title](const QString &mime, const QString &features) {
+        if (abortCastIfScreenDead())
+            return;
         if (mime == "text/html" && m_resolveAttemptedUrl != m_sourceUrl) {
             // A web page (YouTube and friends), not a stream: resolve it to
             // the direct media URL with yt-dlp, then cast that instead.
@@ -1445,13 +1602,18 @@ void Backend::startCast() {
         const QString metadata = didlMetadata(title, url, mime, features);
         const QString inner = setUriInner(url, metadata);
         soapCall("SetAVTransportURI", inner, [this](bool ok, const QByteArray &body, int) {
+            if (abortCastIfScreenDead())
+                return;
             if (!ok) {
                 if (m_replayInProgress) {
                     reconnectFailed();
                 } else {
                     setBusy(false);
                     const int error = upnpErrorCode(body);
+                    // Offer before teardown: snapshotSource() still sees a
+                    // live screen cast and declines to convert its URL.
                     offerConversionForError(error);
+                    teardownScreenCast();
                     setState(State::Error, error);
                 }
                 emit castFinished(false);
@@ -1470,6 +1632,7 @@ void Backend::playTransport(int retriesLeft) {
                      // 701 is how Samsung answers Play while it transitions;
                      // the state refresh right after settles what is true.
                      m_replayInProgress = false;
+                     m_screenPending = false;
                      m_sessionActive = true;
                      m_manualStop = false;
                      m_playClock.restart();
@@ -1497,7 +1660,9 @@ void Backend::playTransport(int retriesLeft) {
                      reconnectFailed();
                  } else {
                      setBusy(false);
+                     // Offer before teardown, as in SetAVTransportURI above.
                      offerConversionForError(error);
+                     teardownScreenCast();
                      setState(State::Error, error);
                  }
                  emit castFinished(false);
@@ -1533,6 +1698,7 @@ void Backend::stop() {
         m_replayInProgress = false;
         m_watchdogAttempts = 0;
         setReconnecting(false);
+        teardownScreenCast();
         m_playing = false;
         m_paused = false;
         emit playbackChanged();
@@ -1573,6 +1739,7 @@ void Backend::stopTransport(int retriesLeft) {
                               m_paused = false;
                               m_watchdogAttempts = 0;
                               setReconnecting(false);
+                              teardownScreenCast();
                               emit playbackChanged();
                               resetPlaybackDetails();
                               setState(State::Stopped);
@@ -1810,6 +1977,16 @@ void Backend::refreshState() {
                          m_refreshPending = false;
                          refreshState();
                      }
+                     return;
+                 }
+                 if (m_screenCasting && !m_captureActive) {
+                     // The encoder died under a poll already in flight:
+                     // the TV believing PLAYING must not resurrect a cast
+                     // whose stream is gone. Settle it as the failure it
+                     // is and drop the queued refresh with it.
+                     m_refreshInFlight = false;
+                     m_refreshPending = false;
+                     failScreenCast(-24);
                      return;
                  }
                  const QString state = transportStateFromXml(body);
