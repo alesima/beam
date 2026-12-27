@@ -88,6 +88,31 @@ void History::clearSources() {
     save();
 }
 
+History::PlaybackPosition History::positionFor(const QString &url) const {
+    for (const PlaybackPosition &position : m_positions) {
+        if (position.url == url)
+            return position;
+    }
+    return {};
+}
+
+void History::savePosition(const PlaybackPosition &position) {
+    if (position.url.isEmpty() || position.positionSeconds <= 0)
+        return;
+    m_positions.removeIf([&position](const PlaybackPosition &known) { return known.url == position.url; });
+    m_positions.prepend({position.url, position.positionSeconds, qMax(0, position.durationSeconds)});
+    while (m_positions.size() > kPositionLimit)
+        m_positions.removeLast();
+    save();
+}
+
+void History::clearPosition(const QString &url) {
+    const qsizetype before = m_positions.size();
+    m_positions.removeIf([&url](const PlaybackPosition &known) { return known.url == url; });
+    if (m_positions.size() != before)
+        save();
+}
+
 void History::load() {
     if (m_path.isEmpty())
         return;
@@ -118,6 +143,15 @@ void History::load() {
         if (m_sources.size() < kLimit)
             m_sources.append(entry);
     }
+    for (const QJsonValue &value : root.value("positions").toArray()) {
+        const QJsonObject position = value.toObject();
+        PlaybackPosition entry;
+        entry.url = position.value("url").toString();
+        entry.positionSeconds = position.value("positionSeconds").toInt();
+        entry.durationSeconds = qMax(0, position.value("durationSeconds").toInt());
+        if (!entry.url.isEmpty() && entry.positionSeconds > 0 && m_positions.size() < kPositionLimit)
+            m_positions.append(entry);
+    }
 }
 
 void History::save() const {
@@ -134,7 +168,13 @@ void History::save() const {
     for (const RecentSource &source : m_sources) {
         sources.append(QJsonObject{{"url", source.url}, {"label", source.label}, {"kind", source.kind}});
     }
-    const QJsonObject root{{"tvs", tvs}, {"sources", sources}};
+    QJsonArray positions;
+    for (const PlaybackPosition &position : m_positions) {
+        positions.append(QJsonObject{{"url", position.url},
+                                     {"positionSeconds", position.positionSeconds},
+                                     {"durationSeconds", position.durationSeconds}});
+    }
+    const QJsonObject root{{"tvs", tvs}, {"sources", sources}, {"positions", positions}};
     QDir().mkpath(QFileInfo(m_path).absolutePath());
     // Atomic: the new file replaces the old in one rename, and a directory
     // that cannot hold a temp file fails the save instead of truncating.

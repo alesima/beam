@@ -92,6 +92,10 @@ struct FakeTv {
     int positionSeconds = 754;
     int durationSeconds = 5400;
     bool seekAccepted = true;
+    // The next N Seek requests fail with this code anyway (701 while the
+    // TV is still transitioning, ahead of accepting seeks again).
+    int seekRejectionCode = 716;
+    int seekRejectionsRemaining = 0;
     // The next N SetAVTransportURI (or Play) requests fail with this UPnP
     // error instead of succeeding: a TV rejecting the stream's format.
     int setRejectionsRemaining = 0;
@@ -208,7 +212,11 @@ struct FakeTv {
                 muted = desired == "1" || desired == "true";
             } else if (action == "Seek") {
                 lastSeekBody = request;
-                if (seekAccepted)
+                if (seekRejectionsRemaining > 0) {
+                    --seekRejectionsRemaining;
+                    status = 500;
+                    body = faultBody(seekRejectionCode);
+                } else if (seekAccepted)
                     positionSeconds = Backend::hmsToSeconds(tagValue(request, "Target"));
                 else {
                     status = 500;
@@ -809,6 +817,275 @@ private slots:
         QCOMPARE(backend.positionSeconds(), 754);
         QVERIFY(!backend.seekSupported());
         QVERIFY(backend.playing());
+    }
+
+    void resumeDecisionsHandleStaleAndArrivedPositions() {
+        using ResumeAction = Backend::ResumeAction;
+        QVERIFY(Backend::resumeAction(754, 5400, 0, 5400) == ResumeAction::Seek);
+        QVERIFY(Backend::resumeAction(754, 5400, 754, 5400) == ResumeAction::AlreadyThere);
+        QVERIFY(Backend::resumeAction(754, 5400, 800, 5400) == ResumeAction::AlreadyThere);
+        QVERIFY(Backend::resumeAction(0, 5400, 0, 5400) == ResumeAction::Discard);
+        // Saved at (or past) the end, under either reported duration.
+        QVERIFY(Backend::resumeAction(5400, 5400, 0, 5400) == ResumeAction::Discard);
+        QVERIFY(Backend::resumeAction(754, 5400, 0, 700) == ResumeAction::Discard);
+        // The source changed under the same URL: the duration gives it away.
+        QVERIFY(Backend::resumeAction(5000, 5400, 0, 3600) == ResumeAction::Discard);
+        // An unreported duration cannot stale a position: still try the seek.
+        QVERIFY(Backend::resumeAction(754, 0, 0, 0) == ResumeAction::Seek);
+        QVERIFY(Backend::resumeAction(754, 5400, 0, 0) == ResumeAction::Seek);
+    }
+
+    void recastResumesAtTheSavedPosition() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString stream = "http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?";
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QCOMPARE(backend.positionSeconds(), 754);
+            QCOMPARE(backend.durationSeconds(), 5400);
+        }
+        // The position poll saved where playback got to, per URL, with its
+        // duration, in the same atomic history file.
+        const History saved(path);
+        QCOMPARE(saved.positionFor(stream).positionSeconds, 754);
+        QCOMPARE(saved.positionFor(stream).durationSeconds, 5400);
+        QVERIFY(saved.positionFor("http://127.0.0.1:11470/other").url.isEmpty());
+
+        // A later cast of the same stream (a new run, the TV at the start
+        // again) seeks back to the saved position instead of from zero.
+        tv.positionSeconds = 0;
+        tv.actions.clear();
+        tv.lastSeekBody.clear();
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QVERIFY(backend.playing());
+            QCOMPARE(tv.actions.count("Seek"), 1);
+            QVERIFY(tv.lastSeekBody.contains("<Unit>REL_TIME</Unit>"));
+            QVERIFY(tv.lastSeekBody.contains("<Target>00:12:34</Target>"));
+            QCOMPARE(tv.positionSeconds, 754);
+            QCOMPARE(backend.positionSeconds(), 754);
+            QVERIFY(backend.seekSupported());
+            backend.stop();
+            QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        }
+    }
+
+    void recastResumeRefusedByTvPlaysFromTheStartAndDropsThePosition() {
+        // The Samsung UN43NU7100: Seek refused, so the recast just plays
+        // from the beginning and the saved position is discarded.
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        FakeTv tv;
+        tv.seekAccepted = false;
+        QVERIFY(tv.start());
+        const QString stream = "http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?";
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            // Reporting the position still works: it was saved on the way.
+            QCOMPARE(backend.positionSeconds(), 754);
+            QVERIFY(!backend.seekSupported());
+        }
+        QCOMPARE(History(path).positionFor(stream).positionSeconds, 754);
+
+        tv.positionSeconds = 0;
+        tv.actions.clear();
+        tv.lastSeekBody.clear();
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QVERIFY(backend.playing());
+            // The resume was attempted, refused, and the cast went on from
+            // the start without breaking.
+            QVERIFY(tv.lastSeekBody.contains("<Target>00:12:34</Target>"));
+            QCOMPARE(tv.positionSeconds, 0);
+            QCOMPARE(backend.positionSeconds(), 0);
+            QVERIFY(!backend.seekSupported());
+        }
+        QVERIFY(History(path).positionFor(stream).url.isEmpty());
+    }
+
+    void recastDropsPositionWhenTheDurationChanged() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString stream = "http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?";
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QCOMPARE(backend.positionSeconds(), 754);
+        }
+        QCOMPARE(History(path).positionFor(stream).durationSeconds, 5400);
+
+        // The same URL now serves a different cut: its duration is the
+        // stale position's giveaway, so no resume seek is attempted (the
+        // only Seek left is the harmless probe to where it already is).
+        tv.positionSeconds = 0;
+        tv.durationSeconds = 3600;
+        tv.actions.clear();
+        tv.lastSeekBody.clear();
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QVERIFY(backend.playing());
+            QCOMPARE(backend.durationSeconds(), 3600);
+            QCOMPARE(tv.positionSeconds, 0);
+            QCOMPARE(backend.positionSeconds(), 0);
+            QVERIFY(!tv.lastSeekBody.contains("00:12:34"));
+            QVERIFY(tv.lastSeekBody.contains("<Target>00:00:00</Target>"));
+        }
+        QVERIFY(History(path).positionFor(stream).url.isEmpty());
+    }
+
+    void recastResumeRetriesWhileTheTvIsTransitioning() {
+        // 701 is how the Samsung answers while it transitions: the resume
+        // seek is retried on the next polls instead of being given up on,
+        // and lands once the TV settles.
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString stream = "http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?";
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QCOMPARE(backend.positionSeconds(), 754);
+        }
+        QCOMPARE(History(path).positionFor(stream).positionSeconds, 754);
+
+        tv.positionSeconds = 0;
+        tv.seekRejectionCode = 701;
+        tv.seekRejectionsRemaining = 2;
+        tv.actions.clear();
+        tv.lastSeekBody.clear();
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            // The cast's own confirming poll is the first attempt; drive a
+            // few more polls by hand until the third attempt lands.
+            for (int poll = 0; poll < 4; ++poll) {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QVERIFY(backend.playing());
+            QCOMPARE(tv.actions.count("Seek"), 3);
+            QCOMPARE(tv.positionSeconds, 754);
+            QCOMPARE(backend.positionSeconds(), 754);
+            QVERIFY(backend.seekSupported());
+        }
+        QCOMPARE(History(path).positionFor(stream).positionSeconds, 754);
+    }
+
+    void recastAlreadyThereDoesNotSeekBackwards() {
+        // A TV that kept its own place past the saved position needs no
+        // resume seek: playback simply continues from where it is, and
+        // saving moves on from there.
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString stream = "http://127.0.0.1:" + QString::number(tv.server.serverPort()) + "/token/0?";
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QCOMPARE(backend.positionSeconds(), 754);
+        }
+
+        tv.positionSeconds = 800;
+        tv.actions.clear();
+        tv.lastSeekBody.clear();
+        {
+            Backend backend(nullptr, static_cast<QObject *>(nullptr), path);
+            backend.setDescriptionUrl(tv.descriptionUrl());
+            backend.setSourceUrl(stream);
+            backend.cast();
+            QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+            {
+                QSignalSpy refreshed(&backend, &Backend::actionFinished);
+                backend.refreshState();
+                QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+            }
+            QVERIFY(backend.playing());
+            QCOMPARE(tv.positionSeconds, 800);
+            QCOMPARE(backend.positionSeconds(), 800);
+            // The only Seek was the probe to where the TV already is.
+            QVERIFY(tv.lastSeekBody.contains("<Target>00:13:20</Target>"));
+            QVERIFY(!tv.lastSeekBody.contains("00:12:34"));
+        }
+        QCOMPARE(History(path).positionFor(stream).positionSeconds, 800);
     }
 
     void castLocalFileServesItAndPlays() {
@@ -1648,6 +1925,57 @@ private slots:
         History corrupt(path);
         QVERIFY(corrupt.tvs().isEmpty());
         QVERIFY(corrupt.sources().isEmpty());
+        QVERIFY(corrupt.positions().isEmpty());
+    }
+
+    void historyStoresPositionsPerUrl() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.json");
+        const QString first = "http://example.com/first.mp4";
+        const QString second = "http://example.com/second.mp4";
+        {
+            History history(path);
+            history.savePosition({first, 754, 5400});
+            history.savePosition({second, 10, 0});
+            // The newest save for a URL replaces the older one.
+            history.savePosition({first, 800, 5400});
+            QCOMPARE(history.positions().size(), 2);
+            QCOMPARE(history.positionFor(first).positionSeconds, 800);
+            QCOMPARE(history.positionFor(first).durationSeconds, 5400);
+            // The start and an empty URL are not progress worth saving.
+            history.savePosition({first, 0, 5400});
+            history.savePosition({"", 5, 5});
+            QCOMPARE(history.positions().size(), 2);
+            QCOMPARE(history.positionFor(first).positionSeconds, 800);
+
+            history.clearPosition(first);
+            QVERIFY(history.positionFor(first).url.isEmpty());
+            QCOMPARE(history.positionFor(second).positionSeconds, 10);
+        }
+        // Round-trip through the file, like the TVs and sources beside it.
+        {
+            const History reloaded(path);
+            QCOMPARE(reloaded.positions().size(), 1);
+            QCOMPARE(reloaded.positionFor(second).positionSeconds, 10);
+            QCOMPARE(reloaded.positionFor(second).durationSeconds, 0);
+        }
+        // Positions are capped like everything else the file remembers.
+        {
+            History history(path);
+            for (int i = 0; i < History::kPositionLimit + 5; ++i)
+                history.savePosition({QString("http://example.com/%1.mp4").arg(i), 60 + i, 5400});
+            QCOMPARE(history.positions().size(), History::kPositionLimit);
+            QVERIFY(history.positionFor("http://example.com/0.mp4").url.isEmpty());
+            QCOMPARE(history.positions().first().positionSeconds, 60 + History::kPositionLimit + 4);
+        }
+        // Bad rows in a hand-edited file are skipped, good ones survive.
+        QVERIFY(write(path, "{\"positions\":[{\"url\":\"\",\"positionSeconds\":5,\"durationSeconds\":9},"
+                            "{\"url\":\"http://example.com/a.mp4\",\"positionSeconds\":0,\"durationSeconds\":9},"
+                            "{\"url\":\"http://example.com/b.mp4\",\"positionSeconds\":30,\"durationSeconds\":-4}]}"));
+        const History salvaged(path);
+        QCOMPARE(salvaged.positions().size(), 1);
+        QCOMPARE(salvaged.positionFor("http://example.com/b.mp4").positionSeconds, 30);
+        QCOMPARE(salvaged.positionFor("http://example.com/b.mp4").durationSeconds, 0);
     }
 
     void mdnsHostComesFromNameOrUrl() {

@@ -243,6 +243,15 @@ public:
     // when playback ran past the early-stop window.
     static bool playlistItemEnded(int positionSeconds, int durationSeconds, qint64 elapsedMs);
 
+    // What a fresh cast does with the position saved for its source, given
+    // where the TV now reports being: seek there, leave it (the TV already
+    // resumed on its own), or drop it as stale — the source changed under
+    // the same URL (a different duration), or the saved spot is at or past
+    // the end as now reported.
+    enum class ResumeAction { Seek, AlreadyThere, Discard };
+    static ResumeAction resumeAction(int savedSeconds, int savedDurationSeconds, int currentSeconds,
+                                     int currentDurationSeconds);
+
 signals:
     void busyChanged();
     void scanningChanged();
@@ -300,6 +309,13 @@ private:
     void setVolumeAvailable(bool available);
     void applyMuted(bool muted);
     void applyPosition(int relSeconds, int durationSeconds);
+    // The URL or file path a position poll saves progress under: the source
+    // as asked for at cast time, so served and resolved casts still resume.
+    QString playbackPositionKey() const;
+    void persistPosition();
+    void armResume(const QString &key);
+    void clearResumePending();
+    void probeSeekIfNeeded(const std::function<void()> &done);
     void setSeekState(SeekState seekState);
     void resetSeekProbe();
     void resetPlaybackDetails();
@@ -401,6 +417,17 @@ private:
     QMap<QString, QString> m_tvAvailability; // Description URL to "available" or "unavailable".
     QString m_servedFilePath;
     History::RecentSource m_pendingSource;
+    // The source key of the session now playing, for saving its position;
+    // empty between casts and during a screen cast (nothing to resume).
+    QString m_castKey;
+    // A fresh cast owing the TV one best-effort Seek back to the saved
+    // position the previous session of the same source reached. Settled by
+    // the first position poll of the new playback.
+    bool m_resumePending = false;
+    QString m_resumeKey;
+    int m_resumeSeconds = 0;
+    int m_resumeDurationSeconds = 0;
+    int m_resumeAttempts = 0;
     QString m_detectedSource;
     QString m_resolveAttemptedUrl;
     bool m_busy = false;
