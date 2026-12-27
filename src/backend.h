@@ -33,6 +33,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playbackChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackChanged)
+    Q_PROPERTY(bool reconnecting READ reconnecting NOTIFY reconnectingChanged)
 
 public:
     explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr);
@@ -56,6 +57,11 @@ public:
     QString statusText() const { return m_statusText; }
     bool playing() const { return m_playing; }
     bool paused() const { return m_paused; }
+    bool reconnecting() const { return m_reconnecting; }
+
+    // Test seam: shrink the watchdog's retry window so a test need not wait
+    // out production backoff (3 tries, 3 s doubling) against the fake TV.
+    void setWatchdogForTest(int maxAttempts, int baseDelayMs);
 
     // Test and CLI seam: point at a known renderer description URL instead of
     // scanning. The name and model still come from the description itself
@@ -101,12 +107,13 @@ signals:
     void sourceChanged();
     void statusChanged();
     void playbackChanged();
+    void reconnectingChanged();
     void scanFinished();
     void castFinished(bool ok);
     void actionFinished(bool ok);
 
 private:
-    enum class State { Idle, Scanning, Ready, Working, Playing, Paused, Stopped, Error };
+    enum class State { Idle, Scanning, Ready, Working, Playing, Paused, Stopped, Reconnecting, Error };
 
     using ReplyCallback = std::function<void(bool, const QByteArray &, int)>;
     void setBusy(bool busy);
@@ -123,11 +130,16 @@ private:
     void playTransport(int retriesLeft);
     void stopTransport(int retriesLeft);
     void updatePollTimer();
+    void setReconnecting(bool reconnecting);
+    void scheduleReconnect();
+    void startReconnectAttempt();
+    void reconnectFailed();
 
     QNetworkAccessManager *m_net = nullptr;
     QUdpSocket *m_ssdp = nullptr;
     QTimer *m_ssdpTimer = nullptr;
     QTimer *m_poll = nullptr;
+    QTimer *m_watchdogTimer = nullptr;
     QList<QNetworkReply *> m_scanReplies;
     QStringList m_scanQueue;
     int m_scanInFlight = 0;
@@ -150,6 +162,18 @@ private:
     bool m_streamDetected = false;
     bool m_playing = false;
     bool m_paused = false;
+    // Session watchdog: a cast the user started and did not stop. While it
+    // holds, an unexpected STOPPED (or failing state poll) replays the same
+    // stream a bounded number of times; a manual stop clears it for good.
+    bool m_sessionActive = false;
+    bool m_manualStop = false;
+    bool m_reconnecting = false;
+    bool m_replayInProgress = false;
+    int m_watchdogAttempts = 0;
+    int m_watchdogMaxAttempts = 3;
+    int m_watchdogBaseDelayMs = 3000;
+    int m_watchdogRemainingMs = 0;
+    int m_retrySecondsLeft = 0;
     State m_state = State::Idle;
     int m_errorCode = 0;
     QString m_statusText;

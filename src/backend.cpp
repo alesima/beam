@@ -56,6 +56,21 @@ Backend::Backend(FilePicker *picker, QObject *parent) : QObject(parent), m_picke
     m_poll = new QTimer(this);
     m_poll->setInterval(4000);
     connect(m_poll, &QTimer::timeout, this, [this] { refreshState(); });
+    m_watchdogTimer = new QTimer(this);
+    m_watchdogTimer->setInterval(100);
+    connect(m_watchdogTimer, &QTimer::timeout, this, [this] {
+        if (m_watchdogRemainingMs <= 100) {
+            m_watchdogTimer->stop();
+            startReconnectAttempt();
+            return;
+        }
+        m_watchdogRemainingMs -= 100;
+        const int secondsLeft = (m_watchdogRemainingMs + 999) / 1000;
+        if (secondsLeft != m_retrySecondsLeft) {
+            m_retrySecondsLeft = secondsLeft;
+            refreshStatus();
+        }
+    });
     connect(m_ssdpTimer, &QTimer::timeout, this, [this] {
         m_scanIsSsdpPhase = false;
         // No multicast answer (many routers block client-to-client multicast):
@@ -147,6 +162,12 @@ void Backend::refreshStatus() {
     case State::Stopped:
         text = tr("Stopped.");
         break;
+    case State::Reconnecting:
+        text = tr("Reconnecting in %1 s… (attempt %2 of %3)")
+                   .arg(m_retrySecondsLeft)
+                   .arg(m_watchdogAttempts)
+                   .arg(m_watchdogMaxAttempts);
+        break;
     case State::Error:
         if (m_errorCode > 0)
             text = tr("The TV returned error %1.").arg(m_errorCode);
@@ -160,6 +181,8 @@ void Backend::refreshStatus() {
             text = tr("The file picker is unavailable.");
         else if (m_errorCode == -12)
             text = tr("yt-dlp was not found. Install it to cast web pages.");
+        else if (m_errorCode == -20)
+            text = tr("Automatic reconnect gave up.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -209,6 +232,58 @@ void Backend::updatePollTimer() {
     } else {
         m_poll->stop();
     }
+}
+
+void Backend::setWatchdogForTest(int maxAttempts, int baseDelayMs) {
+    m_watchdogMaxAttempts = qMax(1, maxAttempts);
+    m_watchdogBaseDelayMs = qMax(0, baseDelayMs);
+}
+
+void Backend::setReconnecting(bool reconnecting) {
+    if (m_reconnecting == reconnecting)
+        return;
+    m_reconnecting = reconnecting;
+    emit reconnectingChanged();
+}
+
+// --- session watchdog ---------------------------------------------------------
+
+void Backend::scheduleReconnect() {
+    if (!m_sessionActive || m_manualStop || m_watchdogTimer->isActive())
+        return;
+    if (m_watchdogAttempts >= m_watchdogMaxAttempts) {
+        m_sessionActive = false;
+        m_watchdogAttempts = 0;
+        setReconnecting(false);
+        setState(State::Error, -20);
+        return;
+    }
+    ++m_watchdogAttempts;
+    int delayMs = m_watchdogBaseDelayMs;
+    for (int i = 1; i < m_watchdogAttempts && delayMs < 30000; ++i)
+        delayMs *= 2;
+    m_watchdogRemainingMs = qMin(delayMs, 30000);
+    m_retrySecondsLeft = (m_watchdogRemainingMs + 999) / 1000;
+    setReconnecting(true);
+    setState(State::Reconnecting);
+    m_watchdogTimer->start();
+}
+
+void Backend::startReconnectAttempt() {
+    if (!m_sessionActive || m_manualStop) {
+        setReconnecting(false);
+        return;
+    }
+    m_replayInProgress = true;
+    setBusy(true);
+    setState(State::Working);
+    startCast();
+}
+
+void Backend::reconnectFailed() {
+    m_replayInProgress = false;
+    setBusy(false);
+    scheduleReconnect();
 }
 
 // --- pure helpers -----------------------------------------------------------
@@ -661,8 +736,12 @@ void Backend::castFile() {
 void Backend::resolveWebPage(const QUrl &pageUrl) {
     const QString ytDlp = QStandardPaths::findExecutable("yt-dlp");
     if (ytDlp.isEmpty()) {
-        setBusy(false);
-        setState(State::Error, -12);
+        if (m_replayInProgress) {
+            reconnectFailed();
+        } else {
+            setBusy(false);
+            setState(State::Error, -12);
+        }
         emit castFinished(false);
         return;
     }
@@ -676,8 +755,12 @@ void Backend::resolveWebPage(const QUrl &pageUrl) {
             startCast();
             return;
         }
-        setBusy(false);
-        setState(State::Error, 0);
+        if (m_replayInProgress) {
+            reconnectFailed();
+        } else {
+            setBusy(false);
+            setState(State::Error, 0);
+        }
         emit castFinished(false);
     });
     process->setProgram(ytDlp);
@@ -686,8 +769,12 @@ void Backend::resolveWebPage(const QUrl &pageUrl) {
     if (!process->waitForStarted(5000)) {
         process->disconnect();
         delete process;
-        setBusy(false);
-        setState(State::Error, -12);
+        if (m_replayInProgress) {
+            reconnectFailed();
+        } else {
+            setBusy(false);
+            setState(State::Error, -12);
+        }
         emit castFinished(false);
     }
 }
@@ -717,6 +804,13 @@ void Backend::cast() {
         setState(State::Error, -2);
         return;
     }
+    // A fresh cast supersedes any pending replay of the previous stream.
+    m_watchdogTimer->stop();
+    m_manualStop = false;
+    m_sessionActive = false;
+    m_replayInProgress = false;
+    m_watchdogAttempts = 0;
+    setReconnecting(false);
     setBusy(true);
     setState(State::Working);
     if (m_controlUrl.isEmpty()) {
@@ -769,8 +863,12 @@ void Backend::startCast() {
         const QString inner = setUriInner(url, metadata);
         soapCall("SetAVTransportURI", inner, [this](bool ok, const QByteArray &body, int) {
             if (!ok) {
-                setBusy(false);
-                setState(State::Error, upnpErrorCode(body));
+                if (m_replayInProgress) {
+                    reconnectFailed();
+                } else {
+                    setBusy(false);
+                    setState(State::Error, upnpErrorCode(body));
+                }
                 emit castFinished(false);
                 return;
             }
@@ -786,6 +884,9 @@ void Backend::playTransport(int retriesLeft) {
                  if (ok || error == 701) {
                      // 701 is how Samsung answers Play while it transitions;
                      // the state refresh right after settles what is true.
+                     m_replayInProgress = false;
+                     m_sessionActive = true;
+                     m_manualStop = false;
                      setBusy(false);
                      m_playing = true;
                      m_paused = false;
@@ -799,8 +900,12 @@ void Backend::playTransport(int retriesLeft) {
                      QTimer::singleShot(1500, this, [this, retriesLeft] { playTransport(retriesLeft - 1); });
                      return;
                  }
-                 setBusy(false);
-                 setState(State::Error, error);
+                 if (m_replayInProgress) {
+                     reconnectFailed();
+                 } else {
+                     setBusy(false);
+                     setState(State::Error, error);
+                 }
                  emit castFinished(false);
              });
 }
@@ -825,10 +930,34 @@ void Backend::pauseToggle() {
 }
 
 void Backend::stop() {
+    if (m_watchdogTimer->isActive()) {
+        // A manual stop during the retry window cancels the replay: the
+        // user asked for silence, so nothing may revive the session.
+        m_watchdogTimer->stop();
+        m_sessionActive = false;
+        m_manualStop = true;
+        m_replayInProgress = false;
+        m_watchdogAttempts = 0;
+        setReconnecting(false);
+        m_playing = false;
+        m_paused = false;
+        emit playbackChanged();
+        setState(State::Stopped);
+        emit actionFinished(true);
+        return;
+    }
     if (m_busy || m_controlUrl.isEmpty()) {
         emit actionFinished(false);
         return;
     }
+    // Mark the intent before going async, so a state poll landing while the
+    // stop is in flight can never mistake it for an unexpected stop.
+    m_manualStop = true;
+    m_sessionActive = false;
+    m_replayInProgress = false;
+    m_watchdogTimer->stop();
+    m_watchdogAttempts = 0;
+    setReconnecting(false);
     setBusy(true);
     stopTransport(2);
 }
@@ -848,6 +977,8 @@ void Backend::stopTransport(int retriesLeft) {
                               setBusy(false);
                               m_playing = false;
                               m_paused = false;
+                              m_watchdogAttempts = 0;
+                              setReconnecting(false);
                               emit playbackChanged();
                               setState(State::Stopped);
                               emit actionFinished(true);
@@ -860,10 +991,27 @@ void Backend::refreshState() {
         return;
     soapCall("GetTransportInfo", "<InstanceID>0</InstanceID>",
              [this](bool ok, const QByteArray &body, int) {
-                 if (!ok)
-                    return;
+                 const bool watchdogArmed = m_sessionActive && !m_manualStop && !m_busy
+                                            && !m_watchdogTimer->isActive();
+                 if (!ok) {
+                     // The TV stopped answering mid-session (closed player,
+                     // dropped network): same unexpected-stop handling.
+                     if (watchdogArmed && (m_playing || m_paused)) {
+                         m_playing = false;
+                         m_paused = false;
+                         emit playbackChanged();
+                         scheduleReconnect();
+                     }
+                     return;
+                 }
                  const QString state = transportStateFromXml(body);
                  if (state == "PLAYING" || state == "TRANSITIONING") {
+                     // Playback confirmed again: the next drop is a new
+                     // incident and gets fresh tries, and any replay still
+                     // counting down is called off.
+                     m_watchdogTimer->stop();
+                     m_watchdogAttempts = 0;
+                     setReconnecting(false);
                      if (!m_playing || m_paused) {
                          m_playing = true;
                          m_paused = false;
@@ -871,6 +1019,9 @@ void Backend::refreshState() {
                      }
                      setState(State::Playing);
                  } else if (state.startsWith("PAUSED")) {
+                     m_watchdogTimer->stop();
+                     m_watchdogAttempts = 0;
+                     setReconnecting(false);
                      if (!m_paused) {
                          m_playing = false;
                          m_paused = true;
@@ -882,7 +1033,10 @@ void Backend::refreshState() {
                          m_playing = false;
                          m_paused = false;
                          emit playbackChanged();
-                         setState(State::Stopped);
+                         if (watchdogArmed)
+                             scheduleReconnect();
+                         else
+                             setState(State::Stopped);
                      }
                  }
                  emit actionFinished(true);

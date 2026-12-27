@@ -35,5 +35,7 @@
   "The portal file picker failed: %1": "Portalfilvælgeren mislykkedes: %1",
   "The XDG desktop portal file chooser is not available.": "XDG-desktopportalens filvælger er ikke tilgængelig.",
   "The file picker is unavailable.": "Filvælgeren er ikke tilgængelig.",
-  "yt-dlp was not found. Install it to cast web pages.": "yt-dlp blev ikke fundet. Installer det for at sende websider."
+  "yt-dlp was not found. Install it to cast web pages.": "yt-dlp blev ikke fundet. Installer det for at sende websider.",
+  "Reconnecting in %1 s… (attempt %2 of %3)": "Genforbinder om %1 s… (forsøg %2 af %3)",
+  "Automatic reconnect gave up.": "Automatisk genforbindelse gav op."
 }
