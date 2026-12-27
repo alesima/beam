@@ -1,9 +1,11 @@
 #include "backend.h"
 
 #include "dbusmpriswatcher.h"
+#include "ffmpegtranscoder.h"
 #include "filepicker.h"
 #include "fileserver.h"
 #include "mpriswatcher.h"
+#include "transcoder.h"
 
 #include <QDir>
 #include <QProcess>
@@ -20,6 +22,7 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QUdpSocket>
+#include <QUuid>
 #include <QXmlStreamReader>
 
 namespace {
@@ -44,21 +47,31 @@ QString tagText(const QByteArray &xml, const QString &tag) {
 } // namespace
 
 Backend::Backend(FilePicker *picker, QObject *parent, const QString &historyPath)
-    : Backend(picker, nullptr, parent, historyPath) {}
+    : Backend(picker, nullptr, nullptr, parent, historyPath) {}
 
 Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent)
-    : Backend(picker, watcher, parent, {}) {}
+    : Backend(picker, watcher, nullptr, parent, {}) {}
 
 Backend::Backend(FilePicker *picker, MprisWatcher *watcher, const QString &historyPath)
-    : Backend(picker, watcher, nullptr, historyPath) {}
+    : Backend(picker, watcher, nullptr, nullptr, historyPath) {}
 
-Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, const QString &historyPath)
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, Transcoder *transcoder, const QString &historyPath)
+    : Backend(picker, watcher, transcoder, nullptr, historyPath) {}
+
+Backend::Backend(FilePicker *picker, MprisWatcher *watcher, Transcoder *transcoder, QObject *parent,
+                 const QString &historyPath)
     : QObject(parent), m_picker(picker), m_history(historyPath) {
     // No watcher handed in means Beam follows the players itself; the
     // watcher only touches the bus from startWatching(), never here.
     m_watcher = watcher ? watcher : new DbusMprisWatcher(this);
     connect(m_watcher, &MprisWatcher::streamChanged, this,
             [this](const QString &url, const QString &title) { applyDetectedStream(url, title, true); });
+    m_transcoder = transcoder ? transcoder : new FfmpegTranscoder(this);
+    connect(m_transcoder, &Transcoder::progressChanged, this, [this](int percent) {
+        if (m_converting)
+            setConvertProgress(percent);
+    });
+    connect(m_transcoder, &Transcoder::finished, this, [this](bool ok) { onConversionFinished(ok); });
     m_server = new FileServer(this);
     if (m_picker) {
         connect(m_picker, &FilePicker::mediaSelected, this, [this](const QList<QUrl> &urls) {
@@ -145,6 +158,16 @@ Backend::Backend(FilePicker *picker, MprisWatcher *watcher, QObject *parent, con
     refreshStatus();
 }
 
+Backend::~Backend() {
+    if (m_transcoder) {
+        // Disconnect first: a cancelled conversion's finished() must not
+        // run the completion path against a half-destroyed Backend.
+        disconnect(m_transcoder, nullptr, this, nullptr);
+        m_transcoder->cancel();
+    }
+    removeConvertedFile();
+}
+
 void Backend::start() {
     detectStream();
     if (selectedTvIndex() >= 0) {
@@ -219,6 +242,10 @@ void Backend::refreshStatus() {
                    .arg(m_watchdogAttempts)
                    .arg(m_watchdogMaxAttempts);
         break;
+    case State::Converting:
+        text = m_convertProgress >= 0 ? tr("Converting to MP4… %1%").arg(m_convertProgress)
+                                      : tr("Converting to MP4…");
+        break;
     case State::Error:
         if (m_errorCode > 0)
             text = tr("The TV returned error %1.").arg(m_errorCode);
@@ -236,6 +263,10 @@ void Backend::refreshStatus() {
             text = tr("That source is no longer available.");
         else if (m_errorCode == -20)
             text = tr("Automatic reconnect gave up.");
+        else if (m_errorCode == -22)
+            text = tr("Conversion to MP4 failed.");
+        else if (m_errorCode == -23)
+            text = tr("ffmpeg was not found. Install it to convert this stream.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -253,6 +284,9 @@ void Backend::setSourceUrl(const QString &url) {
     m_sourceUrl = trimmed;
     m_streamDetected = false;
     m_sourceLabel.clear();
+    // A different source than the one that was rejected makes its
+    // conversion offer stale; the next rejection offers again.
+    clearConvertOffer();
     emit sourceUrlChanged();
     emit sourceChanged();
 }
@@ -743,6 +777,16 @@ QString Backend::lanIpv4() {
     return {};
 }
 
+bool Backend::isCodecRejection(int upnpErrorCode) {
+    return upnpErrorCode == 714 || upnpErrorCode == 716;
+}
+
+bool Backend::stoppedRightAfterPlay(qint64 elapsedMs, int positionSeconds) {
+    // Fifteen seconds in and still at the start: the TV took the URI, tried
+    // to decode, and quit — not a network drop after real playback.
+    return elapsedMs >= 0 && elapsedMs < 15000 && positionSeconds >= 0 && positionSeconds <= 5;
+}
+
 // --- network primitives -------------------------------------------------------
 
 void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
@@ -1128,31 +1172,188 @@ void Backend::resolveWebPage(const QUrl &pageUrl) {
 
 // --- transport ----------------------------------------------------------------
 
-void Backend::captureCastSource() {
-    // Remember what the user asked to cast, before serving a file rewrites
-    // the URL to Beam's own server or yt-dlp resolves a web page to a direct
-    // stream. The entry only reaches the recent list when Play succeeds.
-    m_pendingSource = {};
-    if (!m_servedFilePath.isEmpty() && servingFile() && m_sourceUrl == m_server->url()) {
-        m_pendingSource = {m_servedFilePath, QFileInfo(m_servedFilePath).fileName(), "file"};
-        return;
-    }
+History::RecentSource Backend::snapshotSource() const {
+    // A converted cast is served from a temp MP4 Beam made; what the user
+    // asked for, and what history should remember, is still the original.
+    if (!m_convertOutput.isEmpty() && !m_convertSource.url.isEmpty() && m_servedFilePath == m_convertOutput
+        && servingFile() && m_sourceUrl == m_server->url())
+        return m_convertSource;
+    if (!m_servedFilePath.isEmpty() && servingFile() && m_sourceUrl == m_server->url())
+        return {m_servedFilePath, QFileInfo(m_servedFilePath).fileName(), "file"};
     if (m_sourceUrl.startsWith("file://")) {
         const QString path = QUrl(m_sourceUrl).toLocalFile();
-        m_pendingSource = {path, QFileInfo(path).fileName(), "file"};
-        return;
+        return {path, QFileInfo(path).fileName(), "file"};
     }
-    if (m_sourceUrl.startsWith('/')) {
-        m_pendingSource = {m_sourceUrl, QFileInfo(m_sourceUrl).fileName(), "file"};
-        return;
-    }
+    if (m_sourceUrl.startsWith('/'))
+        return {m_sourceUrl, QFileInfo(m_sourceUrl).fileName(), "file"};
     QString label = m_sourceLabel;
     if (label.isEmpty()) {
         const QString fileName = QFileInfo(QUrl(m_sourceUrl).path()).fileName();
         if (fileName.contains('.'))
             label = fileName;
     }
-    m_pendingSource = {m_sourceUrl, label, "url"};
+    return {m_sourceUrl, label, "url"};
+}
+
+void Backend::captureCastSource() {
+    // Remember what the user asked to cast, before serving a file rewrites
+    // the URL to Beam's own server or yt-dlp resolves a web page to a direct
+    // stream. The entry only reaches the recent list when Play succeeds.
+    m_pendingSource = snapshotSource();
+}
+
+// --- conversion fallback --------------------------------------------------------
+//
+// The TV rejected a format it cannot decode. Converting is opt-in — it
+// costs real CPU — so a rejection only offers it, in the same window, and
+// the click converts the original source to an MP4 Beam serves itself from
+// the same file server a cast file uses, then casts that.
+
+void Backend::setConvertOffered(bool offered) {
+    if (m_convertOffered == offered)
+        return;
+    m_convertOffered = offered;
+    emit convertOfferedChanged();
+}
+
+void Backend::clearConvertOffer() {
+    setConvertOffered(false);
+}
+
+void Backend::setConverting(bool converting) {
+    if (m_converting == converting)
+        return;
+    m_converting = converting;
+    emit convertingChanged();
+}
+
+void Backend::setConvertProgress(int percent) {
+    const int clamped = percent < 0 ? -1 : qBound(0, percent, 100);
+    if (m_convertProgress == clamped)
+        return;
+    m_convertProgress = clamped;
+    emit convertProgressChanged();
+    if (m_state == State::Converting)
+        refreshStatus();
+}
+
+void Backend::removeConvertedFile() {
+    if (!m_convertOutput.isEmpty()) {
+        QFile::remove(m_convertOutput);
+        m_convertOutput.clear();
+    }
+}
+
+bool Backend::offerConversion() {
+    if (m_converting)
+        return false;
+    // The source already is the converted MP4: converting it again cannot
+    // change the answer, so a second rejection stays a plain failure.
+    if (!m_convertOutput.isEmpty() && m_servedFilePath == m_convertOutput)
+        return false;
+    const History::RecentSource source = snapshotSource();
+    if (source.url.isEmpty())
+        return false;
+    if (source.kind == "file" && !QFileInfo::exists(source.url))
+        return false;
+    if (source.kind == "url") {
+        const QUrl url(source.url);
+        if (!url.isValid() || !url.scheme().startsWith("http"))
+            return false;
+    }
+    m_convertSource = source;
+    setConvertOffered(true);
+    return true;
+}
+
+bool Backend::offerConversionForError(int upnpErrorCode) {
+    return isCodecRejection(upnpErrorCode) && offerConversion();
+}
+
+void Backend::convertToMp4() {
+    if (m_converting || m_busy)
+        return;
+    if (m_convertSource.url.isEmpty())
+        return;
+    if (m_descriptionUrl.isEmpty()) {
+        setState(State::Error, -1);
+        return;
+    }
+    if (!m_transcoder || !m_transcoder->available()) {
+        // The offer stays up: installing ffmpeg makes the same click work.
+        setState(State::Error, -23);
+        emit convertFinished(false);
+        return;
+    }
+    // Converting supersedes any watchdog replay counting down for the
+    // rejected stream: nothing may revive the original underneath it.
+    m_watchdogTimer->stop();
+    m_watchdogAttempts = 0;
+    m_sessionActive = false;
+    m_manualStop = true;
+    setReconnecting(false);
+    removeConvertedFile();
+    m_convertOutput = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + "/beam-convert-"
+                      + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".mp4";
+    m_convertCancelled = false;
+    clearConvertOffer();
+    setConvertProgress(-1);
+    setConverting(true);
+    setBusy(true);
+    setState(State::Converting);
+    // The input is the source as asked for: a local path for a file, the
+    // URL as-is for a stream (ffmpeg runs here, so a localhost Stremio URL
+    // needs no rewrite to the LAN address the TV would use).
+    m_transcoder->start(m_convertSource.url, m_convertOutput);
+}
+
+void Backend::cancelConvert() {
+    if (!m_converting)
+        return;
+    // The transcoder's finished(false) lands in onConversionFinished(),
+    // which drops the partial output and frees the window: cancelling
+    // cannot leave the app waiting on a conversion nobody is running.
+    m_convertCancelled = true;
+    m_transcoder->cancel();
+}
+
+void Backend::onConversionFinished(bool ok) {
+    if (!m_converting)
+        return;
+    const bool cancelled = m_convertCancelled;
+    m_convertCancelled = false;
+    setConverting(false);
+    setBusy(false);
+    setConvertProgress(-1);
+    if (cancelled) {
+        removeConvertedFile();
+        m_convertSource = {};
+        setState(State::Ready);
+        emit convertFinished(false);
+        return;
+    }
+    if (!ok || m_convertOutput.isEmpty() || !QFileInfo::exists(m_convertOutput)
+        || QFileInfo(m_convertOutput).size() == 0) {
+        removeConvertedFile();
+        // Keep the offer: the same click retries once the cause is fixed.
+        setConvertOffered(true);
+        setState(State::Error, -22);
+        emit convertFinished(false);
+        return;
+    }
+    const QString label = m_convertSource.label;
+    if (!serveFile(m_convertOutput)) {
+        setConvertOffered(true);
+        setState(State::Error, 0);
+        emit convertFinished(false);
+        return;
+    }
+    if (!label.isEmpty())
+        setSourceLabel(label);
+    emit convertFinished(true);
+    // cast() snapshots the pending source through snapshotSource(), which
+    // maps the served temp MP4 back to the original source for history.
+    cast();
 }
 
 void Backend::cast() {
@@ -1162,6 +1363,8 @@ void Backend::cast() {
         setState(State::Error, -1);
         return;
     }
+    // A fresh cast supersedes any conversion offered for the last failure.
+    clearConvertOffer();
     captureCastSource();
     if (m_sourceUrl.startsWith("file://")) {
         if (!serveFile(QUrl(m_sourceUrl).toLocalFile())) {
@@ -1247,7 +1450,9 @@ void Backend::startCast() {
                     reconnectFailed();
                 } else {
                     setBusy(false);
-                    setState(State::Error, upnpErrorCode(body));
+                    const int error = upnpErrorCode(body);
+                    offerConversionForError(error);
+                    setState(State::Error, error);
                 }
                 emit castFinished(false);
                 return;
@@ -1267,6 +1472,7 @@ void Backend::playTransport(int retriesLeft) {
                      m_replayInProgress = false;
                      m_sessionActive = true;
                      m_manualStop = false;
+                     m_playClock.restart();
                      if (!m_pendingSource.url.isEmpty()) {
                          m_history.addSource(m_pendingSource);
                          m_pendingSource = {};
@@ -1291,6 +1497,7 @@ void Backend::playTransport(int retriesLeft) {
                      reconnectFailed();
                  } else {
                      setBusy(false);
+                     offerConversionForError(error);
                      setState(State::Error, error);
                  }
                  emit castFinished(false);
@@ -1613,6 +1820,9 @@ void Backend::refreshState() {
                      m_watchdogTimer->stop();
                      m_watchdogAttempts = 0;
                      setReconnecting(false);
+                     // Playback is alive, so an early-stop conversion
+                     // offer has been answered by the stream itself.
+                     clearConvertOffer();
                      if (!m_playing || m_paused) {
                          m_playing = true;
                          m_paused = false;
@@ -1631,10 +1841,22 @@ void Backend::refreshState() {
                      setState(State::Paused);
                  } else if (state == "STOPPED" || state == "NO_MEDIA_PRESENT") {
                      if (m_playing || m_paused) {
+                         const bool stoppedEarly =
+                             m_sessionActive && !m_manualStop
+                             && stoppedRightAfterPlay(m_playClock.isValid() ? m_playClock.elapsed() : -1,
+                                                      m_positionSeconds);
                          m_playing = false;
                          m_paused = false;
                          emit playbackChanged();
                          resetPlaybackDetails();
+                         if (stoppedEarly)
+                             // Accepted at Play, dead within seconds at the
+                             // start: likely a codec the TV cannot decode.
+                             // Offer the conversion, but let the watchdog
+                             // replay below run anyway — a transient drop
+                             // right after Play recovers the same way, and
+                             // a confirmed PLAYING poll clears the offer.
+                             offerConversion();
                          if (watchdogArmed)
                              scheduleReconnect();
                          else
