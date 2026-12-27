@@ -11,6 +11,8 @@
   "Detect from Stremio": "Detect from Stremio",
   "Detect the Stremio stream": "Detect the Stremio stream",
   "Enter a stream URL first.": "Enter a stream URL first.",
+  "Mute": "Mute",
+  "Mute or unmute": "Mute or unmute",
   "No TV found on this network.": "No TV found on this network.",
   "No TV found yet. Scan for TVs first.": "No TV found yet. Scan for TVs first.",
   "No stream is playing in VLC or mpv.": "No stream is playing in VLC or mpv.",
@@ -42,5 +44,7 @@
   "The portal file picker failed: %1": "The portal file picker failed: %1",
   "Turn auto-cast on or off": "Turn auto-cast on or off",
   "Unavailable": "Unavailable",
+  "Unmute": "Unmute",
+  "Volume": "Volume",
   "yt-dlp was not found. Install it to cast web pages.": "yt-dlp was not found. Install it to cast web pages."
 }
