@@ -197,14 +197,22 @@ public:
     static QString protocolInfoFor(const QUrl &url, const QString &mimeOverride = {},
                                    const QString &features = "*");
     static QString didlMetadata(const QString &title, const QUrl &url);
+    // subtitleUrl, when set, is the one external .srt offered with the item:
+    // a second text/srt res for generic renderers plus Samsung's
+    // sec:CaptionInfoEx, whose header twin the file server answers.
     static QString didlMetadata(const QString &title, const QUrl &url, const QString &mimeOverride,
-                                const QString &features);
+                                const QString &features, const QString &subtitleUrl = {});
     static QByteArray soapEnvelope(const QString &action, const QString &inner,
                                    const QString &service = QStringLiteral("AVTransport"));
     static QString setUriInner(const QUrl &url, const QString &metadata);
     static QString rewriteLocalhost(const QUrl &url, const QString &lanIp);
     static QString streamUrlFromArgs(const QStringList &args);
     static QString mediaKindForPath(const QString &path);
+    // The .srt companion of a local media file, if there is one: the exact
+    // `<name>.srt` first, then the first `<name>.<lang>.srt` in name order
+    // (DLNA metadata carries the one caption a Samsung set will fetch).
+    // Empty when the media file is gone or no companion sits beside it.
+    static QString subtitlePathFor(const QString &mediaPath);
     static QString localMediaFromArgs(const QStringList &args);
     static QStringList ytDlpArgs(const QString &url);
     static QString detectStreamInProc(const QString &root);
@@ -311,6 +319,10 @@ private:
     void probeHosts();
     void probeMime(const QUrl &url, const std::function<void(const QString &, const QString &)> &done);
     bool serveFile(const QString &path);
+    // The served companion's URL while the source on the TV is the file
+    // being served and its .srt is still on disk; empty otherwise, so a
+    // remote stream or a screen cast never offers a stale caption.
+    QString servedSubtitleUrl() const;
     // Adopts a stream a player reported (over MPRIS, from the watcher's
     // current stream, or from the /proc fallback) as the source, serving it
     // first when it is a local file. Returns true when the source changed;
@@ -400,6 +412,7 @@ private:
     History m_history;
     QMap<QString, QString> m_tvAvailability; // Description URL to "available" or "unavailable".
     QString m_servedFilePath;
+    QString m_subtitlePath;
     History::RecentSource m_pendingSource;
     QString m_detectedSource;
     QString m_resolveAttemptedUrl;

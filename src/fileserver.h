@@ -17,10 +17,15 @@ class FileServer : public QTcpServer {
 public:
     explicit FileServer(QObject *parent = nullptr);
 
-    bool start(const QString &filePath, const QString &hostIp);
+    // subtitlePath is the optional .srt companion of the media file: served
+    // at subtitleUrl(), named in the CaptionInfo.sec answer to a video
+    // request carrying getCaptionInfo.sec, and referenced from the cast
+    // metadata by the caller.
+    bool start(const QString &filePath, const QString &hostIp, const QString &subtitlePath = {});
     void stop();
     bool isServing() const { return isListening(); }
     QString url() const;
+    QString subtitleUrl() const;
 
 protected:
     void incomingConnection(qintptr socketDescriptor) override;
@@ -36,6 +41,7 @@ private:
     void respond(QTcpSocket *socket, Session *session, const QString &headers);
 
     QString m_filePath;
+    QString m_subtitlePath;
     QString m_hostIp;
     QMap<QTcpSocket *, Session *> m_sessions;
 };

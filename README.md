@@ -71,6 +71,24 @@ the TV already understands.
    plays); **Pause** pauses the current item and **Stop** stops the queue.
    A stop well before an item's end is still a drop, not an ending — the
    watchdog reconnects the same item as before.
+   Subtitles and audio tracks have no standard DLNA switch, so what
+   arrives is the container's business plus one Samsung extension. When
+   the cast is a local file with an `.srt` companion beside it
+   (`movie.srt`, or the first `movie.<lang>.srt` such as
+   `movie.pt-br.srt`), Beam serves that caption too and offers it in the
+   cast metadata the two ways Samsung sets read: a `text/srt` resource
+   and `sec:CaptionInfoEx`, and it answers the caption URL on the video
+   request itself when the TV asks with `getCaptionInfo.sec`. Only one
+   caption can be offered that way, and only for local files — a remote
+   stream (Stremio and friends) is cast exactly as before, embedded
+   subtitles and all. Subtitles inside the file ride along untouched
+   whenever the TV accepts the container, and choosing among embedded
+   audio tracks stays with the TV's own player controls: AVTransport
+   metadata has no audio-track selection to offer. **Convert to MP4**
+   keeps the first video and first audio track only, so embedded
+   subtitles and extra audio tracks do not survive a conversion.
+   `.ass`/`.vtt` companions are not offered: no `sec:type` for them is
+   attested on the UN43NU7100, so Beam does not guess.
 4. **Skip the ritual next time.** Beam remembers the TVs it has found and
    the last 10 sources it successfully cast (URLs and files) in
    `history.json` in its app data folder (`~/.local/share/beam`). A known
@@ -137,7 +155,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | --- | --- |
 | `beam check` | Scan for a DLNA TV; exit 1 when none answers |
 | `beam source` | Print the Stremio stream VLC is playing |
-| `beam cast <url> [--convert]` | Play a URL on the TV (detects the stream when omitted); `--convert` transcodes a format-rejected stream to MP4 with ffmpeg first; a `.m3u`/`.m3u8` file or URL casts item by item as a queue and this process stays alive advancing it |
+| `beam cast <url> [--convert]` | Play a URL on the TV (detects the stream when omitted); `--convert` transcodes a format-rejected stream to MP4 with ffmpeg first; a `.m3u`/`.m3u8` file or URL casts item by item as a queue and this process stays alive advancing it; a local media file's same-name `.srt` companion is offered automatically |
 | `beam cast-screen` | Cast the screen to the TV (portal picker; Ctrl+C stops) |
 | `beam pause` | Pause or resume playback |
 | `beam stop` | Stop playback |
@@ -200,6 +218,13 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   at (or near) its reported end; a TV that reports no duration advances
   once playback ran past the first seconds. A stop well before the end
   reconnects the same item instead.
+- **No subtitles on the TV.** For a local file, the `.srt` must sit beside
+  the movie sharing its base name (`movie.srt`, or `movie.pt.srt`); Beam
+  offers that one caption automatically. Embedded subtitles show only when
+  the TV accepts the container, and **Convert to MP4** drops them (extra
+  audio tracks too — first audio track only survives). A remote stream
+  carries whatever its server sends. Some sets also need captions enabled
+  from the TV remote itself.
 - **Playback starts then stops.** The TV downloads from this machine; keep
   Stremio (and its streaming server) running while watching, and keep this
   machine awake. Check the firewall rule above if the TV never connects.
