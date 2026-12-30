@@ -4,6 +4,7 @@
 #include <QEventLoop>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeySequence>
@@ -41,7 +42,10 @@ const char *usageText =
     "                                  stream when no URL is given). With\n"
     "                                  --convert, a stream the TV rejects for\n"
     "                                  its format is transcoded to MP4 with\n"
-    "                                  ffmpeg and the MP4 is cast instead\n"
+    "                                  ffmpeg and the MP4 is cast instead. A\n"
+    "                                  .m3u/.m3u8 file or URL casts as a queue,\n"
+    "                                  item by item; this process then stays\n"
+    "                                  alive advancing it until Ctrl+C\n"
     "  beam cast-screen [--tv <url>] [--json]\n"
     "                                  Cast the screen (asks through the\n"
     "                                  screencast portal which one to share)\n"
@@ -151,8 +155,21 @@ int runCli(Backend &backend, const QStringList &args) {
             return QStringLiteral("paused");
         return QStringLiteral("stopped");
     };
+    auto queueJson = [&]() {
+        QJsonArray queue;
+        for (const QVariant &item : backend.queue()) {
+            const QVariantMap entry = item.toMap();
+            queue.append(QJsonObject{{"url", entry.value("url").toString()},
+                                     {"label", entry.value("label").toString()}});
+        }
+        return queue;
+    };
     auto report = [&](const QJsonObject &extra) {
         QJsonObject object = extra;
+        if (!backend.queue().isEmpty()) {
+            object["queue"] = queueJson();
+            object["queueIndex"] = backend.queueIndex();
+        }
         object["state"] = stateName();
         object["tv"] = backend.tvName();
         object["positionSeconds"] = backend.positionSeconds();
@@ -240,8 +257,14 @@ int runCli(Backend &backend, const QStringList &args) {
                 printJson({{"found", false}});
             return 1;
         }
-        if (json)
-            printJson({{"found", true}, {"url", detected}, {"label", backend.sourceLabel()}});
+        if (json) {
+            QJsonObject object{{"found", true}, {"url", detected}, {"label", backend.sourceLabel()}};
+            if (!backend.queue().isEmpty()) {
+                object["queue"] = queueJson();
+                object["queueIndex"] = backend.queueIndex();
+            }
+            printJson(object);
+        }
         else
             std::printf("%s\n", qPrintable(detected));
         return 0;
@@ -310,7 +333,11 @@ int runCli(Backend &backend, const QStringList &args) {
         report({{"url", url}});
         if (!backend.playing() && !backend.paused())
             return 1;
-        if (backend.servingFile() || backend.screenCasting())
+        if (backend.queue().size() > 1)
+            // Advancing the queue happens here, on this process's polls:
+            // leaving now would strand the TV on the first item.
+            stayAliveHosting("Playing the queue from this process. Ctrl+C stops.");
+        else if (backend.servingFile() || backend.screenCasting())
             stayAliveHosting("Serving the file from this process. Ctrl+C stops.");
         return 0;
     }

@@ -109,8 +109,22 @@ Backend::Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capt
     m_server = new FileServer(this);
     if (m_picker) {
         connect(m_picker, &FilePicker::mediaSelected, this, [this](const QList<QUrl> &urls) {
-            if (!urls.isEmpty() && serveFile(urls.first().toLocalFile()))
+            if (urls.isEmpty())
+                return;
+            const QString path = urls.first().toLocalFile();
+            if (isPlaylistSource(path)) {
+                // A picked playlist becomes the queue; cast() plays it
+                // from the first item.
+                const QList<History::RecentSource> items = playlistItemsFromFile(path);
+                if (items.isEmpty())
+                    setState(State::Error, -25);
+                else if (!setQueue(items))
+                    setState(State::Error, -14);
+                else
+                    cast();
+            } else if (serveFile(path)) {
                 cast();
+            }
         });
         connect(m_picker, &FilePicker::failed, this, [this](const QString &) { setState(State::Error, -9); });
     }
@@ -311,6 +325,8 @@ void Backend::refreshStatus() {
             text = tr("ffmpeg was not found. Install it to convert this stream.");
         else if (m_errorCode == -24)
             text = tr("Screen capture is unavailable or failed.");
+        else if (m_errorCode == -25)
+            text = tr("That playlist is empty or could not be read.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -331,6 +347,14 @@ void Backend::setSourceUrl(const QString &url) {
     // A different source than the one that was rejected makes its
     // conversion offer stale; the next rejection offers again.
     clearConvertOffer();
+    if (!m_adoptingQueueItem && !m_queue.isEmpty()) {
+        // A source set from outside the queue (typed, detected, picked, a
+        // screen cast) replaces the queue: advancing into the old queue's
+        // next item after it would never be what the user asked for.
+        m_queue.clear();
+        m_queueIndex = -1;
+        emit queueChanged();
+    }
     emit sourceUrlChanged();
     emit sourceChanged();
 }
@@ -436,6 +460,130 @@ void Backend::castRecent(int index) {
 void Backend::clearRecents() {
     m_history.clearSources();
     emit historyChanged();
+}
+
+QVariantList Backend::queue() const {
+    QVariantList list;
+    for (int i = 0; i < m_queue.size(); ++i) {
+        const History::RecentSource &item = m_queue.at(i);
+        list.append(QVariantMap{{"url", item.url},
+                                {"label", item.label},
+                                {"kind", item.kind},
+                                {"current", i == m_queueIndex}});
+    }
+    return list;
+}
+
+bool Backend::setQueue(const QList<History::RecentSource> &items) {
+    m_queue = items;
+    m_queueIndex = -1;
+    if (items.isEmpty()) {
+        emit queueChanged();
+        return false;
+    }
+    return adoptQueueItem(0);
+}
+
+bool Backend::adoptQueueItem(int index) {
+    if (index < 0 || index >= m_queue.size())
+        return false;
+    const History::RecentSource item = m_queue.at(index);
+    m_queueIndex = index;
+    // Setting the source here must not clear the queue it belongs to.
+    m_adoptingQueueItem = true;
+    bool ok = false;
+    if (item.kind == "file") {
+        ok = serveFile(item.url);
+        if (ok && !item.label.isEmpty())
+            // The playlist named this item; what serveFile just set (the
+            // file name) is only the fallback label.
+            m_sourceLabel = item.label;
+    } else {
+        setSourceUrl(item.url);
+        m_sourceLabel = item.label;
+        ok = true;
+    }
+    m_adoptingQueueItem = false;
+    emit queueChanged();
+    emit sourceChanged();
+    return ok;
+}
+
+bool Backend::advanceQueue() {
+    if (m_queue.isEmpty())
+        return false;
+    const bool hadNext = m_queueIndex + 1 < m_queue.size();
+    while (m_queueIndex + 1 < m_queue.size()) {
+        // adoptQueueItem moves the index onto the item it tried, so a
+        // failed serve (a local file gone since the playlist was read)
+        // lands the loop on the following item.
+        if (adoptQueueItem(m_queueIndex + 1)) {
+            cast();
+            return true;
+        }
+    }
+    // The queue is done: no replay of the last item, and nothing revives a
+    // session the user already stopped.
+    m_sessionActive = false;
+    m_watchdogAttempts = 0;
+    setReconnecting(false);
+    if (hadNext)
+        setState(State::Error, -14);
+    else
+        setState(State::Stopped);
+    emit queueChanged();
+    return false;
+}
+
+void Backend::removeFromQueue(int index) {
+    if (index < 0 || index >= m_queue.size())
+        return;
+    if (index == m_queueIndex && (m_playing || m_paused)) {
+        // The item on the TV stays in the queue while it plays: removing
+        // it would leave the advance with nothing honest to point at.
+        // Stopping first frees it, like every other item.
+        return;
+    }
+    m_queue.removeAt(index);
+    if (m_queue.isEmpty()) {
+        m_queueIndex = -1;
+        emit queueChanged();
+        return;
+    }
+    if (index < m_queueIndex) {
+        --m_queueIndex;
+        emit queueChanged();
+    } else if (index == m_queueIndex) {
+        // The following item slides into the current slot (or the new
+        // last item); it becomes the source without casting anything.
+        adoptQueueItem(qMin(index, m_queue.size() - 1));
+    } else {
+        emit queueChanged();
+    }
+}
+
+void Backend::moveQueueItem(int from, int to) {
+    if (from < 0 || to < 0 || from >= m_queue.size() || to >= m_queue.size() || from == to)
+        return;
+    const History::RecentSource item = m_queue.takeAt(from);
+    m_queue.insert(to, item);
+    if (m_queueIndex == from)
+        m_queueIndex = to;
+    else if (from < m_queueIndex && m_queueIndex <= to)
+        --m_queueIndex;
+    else if (to <= m_queueIndex && m_queueIndex < from)
+        ++m_queueIndex;
+    emit queueChanged();
+}
+
+void Backend::playQueueItem(int index) {
+    if (index < 0 || index >= m_queue.size() || m_busy)
+        return;
+    if (!adoptQueueItem(index)) {
+        setState(State::Error, -14);
+        return;
+    }
+    cast();
 }
 
 void Backend::setMonitoring(bool active) {
@@ -668,21 +816,97 @@ QString Backend::detectStreamInProc(const QString &root) {
             continue;
         const QString suffix = QFileInfo(local).suffix().toLower();
         if (suffix == "m3u" || suffix == "m3u8") {
-            // VLC was handed a playlist file; the stream is its first URL.
-            QFile playlist(local);
-            if (playlist.open(QIODevice::ReadOnly)) {
-                const QStringList lines = QString::fromUtf8(playlist.readAll()).split('\n');
-                for (const QString &line : lines) {
-                    const QString trimmed = line.trimmed();
-                    if (trimmed.startsWith("http://") || trimmed.startsWith("https://"))
-                        return trimmed;
-                }
-            }
-            continue;
+            // VLC was handed a playlist file; the playlist itself is the
+            // source now, and expanding it into the queue is the caller's
+            // job (applyDetectedStream), not just taking its first entry.
+            return local;
         }
         return local;
     }
     return {};
+}
+
+bool Backend::isPlaylistSource(const QString &source) {
+    const QString trimmed = source.trimmed();
+    QString path;
+    if (trimmed.startsWith("file://"))
+        path = QUrl(trimmed).toLocalFile();
+    else if (trimmed.startsWith("http://") || trimmed.startsWith("https://"))
+        path = QUrl(trimmed).path();
+    else
+        path = trimmed;
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    return suffix == "m3u" || suffix == "m3u8";
+}
+
+QList<History::RecentSource> Backend::parsePlaylist(const QByteArray &content, const QString &base) {
+    QList<History::RecentSource> items;
+    const bool baseIsUrl = base.startsWith("http://") || base.startsWith("https://");
+    QString pendingTitle;
+    for (const QString &line : QString::fromUtf8(content).split('\n')) {
+        // Trimming a line also drops the carriage return of a CRLF file.
+        const QString entry = line.trimmed();
+        if (entry.isEmpty())
+            continue;
+        if (entry.startsWith('#')) {
+            if (entry.startsWith("#EXTINF:")) {
+                const int comma = entry.indexOf(',');
+                pendingTitle = comma >= 0 ? entry.mid(comma + 1).trimmed() : QString();
+            }
+            continue;
+        }
+        QString label = pendingTitle;
+        pendingTitle.clear();
+        QString url;
+        QString kind;
+        if (entry.startsWith("http://") || entry.startsWith("https://")) {
+            url = entry;
+            kind = QStringLiteral("url");
+            if (label.isEmpty()) {
+                const QString fileName = QFileInfo(QUrl(entry).path()).fileName();
+                if (fileName.contains('.'))
+                    label = fileName;
+            }
+        } else {
+            QString path;
+            if (entry.startsWith("file://"))
+                path = QUrl(entry).toLocalFile();
+            else if (entry.startsWith('/'))
+                path = entry;
+            else if (baseIsUrl) {
+                url = QUrl(base).resolved(QUrl(entry)).toString();
+                kind = QStringLiteral("url");
+                if (label.isEmpty()) {
+                    const QString fileName = QFileInfo(QUrl(url).path()).fileName();
+                    if (fileName.contains('.'))
+                        label = fileName;
+                }
+            } else {
+                path = QDir::cleanPath(base.isEmpty() ? entry : base + "/" + entry);
+            }
+            if (!path.isEmpty()) {
+                const QString suffix = QFileInfo(path).suffix().toLower();
+                if (suffix == "m3u" || suffix == "m3u8")
+                    // A local entry pointing at another playlist is not a
+                    // playable item; expanding it would replace this queue.
+                    continue;
+                url = path;
+                kind = QStringLiteral("file");
+                if (label.isEmpty())
+                    label = QFileInfo(path).fileName();
+            }
+        }
+        if (!url.isEmpty())
+            items.append({url, label, kind});
+    }
+    return items;
+}
+
+QList<History::RecentSource> Backend::playlistItemsFromFile(const QString &path) {
+    QFile playlist(path);
+    if (!playlist.open(QIODevice::ReadOnly))
+        return {};
+    return parsePlaylist(playlist.readAll(), QFileInfo(path).absolutePath());
 }
 
 bool Backend::parseDescription(const QByteArray &xml, QString *name, QString *model, QString *control,
@@ -830,6 +1054,24 @@ bool Backend::stoppedRightAfterPlay(qint64 elapsedMs, int positionSeconds) {
     // Fifteen seconds in and still at the start: the TV took the URI, tried
     // to decode, and quit — not a network drop after real playback.
     return elapsedMs >= 0 && elapsedMs < 15000 && positionSeconds >= 0 && positionSeconds <= 5;
+}
+
+bool Backend::playlistItemEnded(int positionSeconds, int durationSeconds, qint64 elapsedMs) {
+    // A position at (within a few seconds of) the reported duration is an
+    // item that played through, however short it was.
+    if (durationSeconds > 0 && positionSeconds > 0 && positionSeconds >= durationSeconds - 5)
+        return true;
+    if (stoppedRightAfterPlay(elapsedMs, positionSeconds))
+        // Dead at the start: the codec-rejection path (and its conversion
+        // offer), never a silent skip to the next item.
+        return false;
+    if (durationSeconds > 0 && positionSeconds > 0)
+        // Stopped well before a known end: a drop mid-item, which the
+        // watchdog reconnects instead of skipping the episode.
+        return false;
+    // No usable duration (live streams often report none): past the
+    // early-stop window is all the evidence a poll can offer.
+    return elapsedMs >= 15000 || positionSeconds > 5;
 }
 
 // --- network primitives -------------------------------------------------------
@@ -1113,15 +1355,52 @@ bool Backend::applyDetectedStream(const QString &rawSource, const QString &title
     }
 
     if (!isHttp) {
-        // A local file (or a playlist VLC resolved for us): serve it here so
-        // the TV can reach it, exactly like a Stremio localhost stream. On
-        // failure serveFile has set the error state; m_detectedSource stays
-        // unset so the next report can adopt it.
-        if (!serveFile(source))
+        // A local file: serve it here so the TV can reach it, exactly like
+        // a Stremio localhost stream. A playlist file instead becomes the
+        // queue (its first item the source). On failure serveFile has set
+        // the error state; m_detectedSource stays unset so the next report
+        // can adopt it.
+        if (isPlaylistSource(source)) {
+            const QList<History::RecentSource> items = playlistItemsFromFile(source);
+            if (items.isEmpty()) {
+                setState(State::Error, -25);
+                return false;
+            }
+            if (!setQueue(items)) {
+                setState(State::Error, -14);
+                return false;
+            }
+        } else if (!serveFile(source)) {
             return false;
+        }
         m_detectedSource = source;
         m_streamDetected = true;
         emit sourceChanged();
+    } else if (isPlaylistSource(source)) {
+        // A remote playlist a player reported (the field and the picker
+        // reach the same expansion through cast()): fetch it, make it the
+        // queue, and let the auto-cast check below its arrival cast it.
+        // m_detectedSource marks the fetch in flight, so a re-announcement
+        // of the same playlist does not fetch it twice.
+        m_detectedSource = source;
+        httpGet(QUrl(source), [this, source, allowAutoCast](bool ok, const QByteArray &body, int) {
+            const QList<History::RecentSource> items = ok ? parsePlaylist(body, source) : QList<History::RecentSource>{};
+            if (items.isEmpty()) {
+                m_detectedSource.clear();
+                setState(State::Error, -25);
+                return;
+            }
+            if (!setQueue(items)) {
+                m_detectedSource.clear();
+                setState(State::Error, -14);
+                return;
+            }
+            m_streamDetected = true;
+            emit sourceChanged();
+            if (allowAutoCast && m_autoCast && m_tvFound && !m_busy && !m_scanning)
+                cast();
+        });
+        return true;
     } else {
         setSourceUrl(source);
         const QString fileName = QFileInfo(QUrl(source).path()).fileName();
@@ -1490,7 +1769,12 @@ void Backend::onConversionFinished(bool ok) {
         return;
     }
     const QString label = m_convertSource.label;
-    if (!serveFile(m_convertOutput)) {
+    // Serving the conversion replaces the current item's source but not
+    // the queue it belongs to.
+    m_adoptingQueueItem = true;
+    const bool served = serveFile(m_convertOutput);
+    m_adoptingQueueItem = false;
+    if (!served) {
         setConvertOffered(true);
         setState(State::Error, 0);
         emit convertFinished(false);
@@ -1502,6 +1786,55 @@ void Backend::onConversionFinished(bool ok) {
     // cast() snapshots the pending source through snapshotSource(), which
     // maps the served temp MP4 back to the original source for history.
     cast();
+}
+
+bool Backend::expandPlaylistForCast() {
+    const QString source = m_sourceUrl.trimmed();
+    if (source.startsWith("http://") || source.startsWith("https://")) {
+        if (m_playlistDepth >= 3) {
+            m_playlistDepth = 0;
+            setState(State::Error, -25);
+            emit castFinished(false);
+            return true;
+        }
+        ++m_playlistDepth;
+        setBusy(true);
+        setState(State::Working);
+        httpGet(QUrl(source), [this, source](bool ok, const QByteArray &body, int) {
+            setBusy(false);
+            const QList<History::RecentSource> items = ok ? parsePlaylist(body, source) : QList<History::RecentSource>{};
+            if (items.isEmpty()) {
+                m_playlistDepth = 0;
+                setState(State::Error, -25);
+                emit castFinished(false);
+                return;
+            }
+            if (!setQueue(items)) {
+                m_playlistDepth = 0;
+                setState(State::Error, -14);
+                emit castFinished(false);
+                return;
+            }
+            // The depth stays counted across the re-entry below: a first
+            // item that is itself a remote playlist expands again, and
+            // only cast() reaching a playable source clears it.
+            cast();
+        });
+        return true;
+    }
+    const QString path = source.startsWith("file://") ? QUrl(source).toLocalFile() : source;
+    const QList<History::RecentSource> items = playlistItemsFromFile(path);
+    if (items.isEmpty()) {
+        setState(State::Error, -25);
+        emit castFinished(false);
+        return true;
+    }
+    if (!setQueue(items)) {
+        setState(State::Error, -14);
+        emit castFinished(false);
+        return true;
+    }
+    return false;
 }
 
 void Backend::cast() {
@@ -1517,6 +1850,12 @@ void Backend::cast() {
         setState(State::Error, -1);
         return;
     }
+    // A playlist source becomes the queue first; for a local playlist the
+    // expansion already made its first item the source, so the cast falls
+    // through to it, and for a remote one the fetch re-enters cast().
+    if (isPlaylistSource(m_sourceUrl) && expandPlaylistForCast())
+        return;
+    m_playlistDepth = 0;
     // A fresh cast supersedes any conversion offered for the last failure.
     clearConvertOffer();
     captureCastSource();
@@ -1636,6 +1975,7 @@ void Backend::playTransport(int retriesLeft) {
                      m_sessionActive = true;
                      m_manualStop = false;
                      m_playClock.restart();
+                     ++m_playGeneration;
                      if (!m_pendingSource.url.isEmpty()) {
                          m_history.addSource(m_pendingSource);
                          m_pendingSource = {};
@@ -1897,10 +2237,15 @@ void Backend::fetchPositionInfo(const std::function<void()> &done) {
         done();
         return;
     }
+    const int generation = m_playGeneration;
     soapCall(QStringLiteral("AVTransport"), m_controlUrl, QStringLiteral("GetPositionInfo"),
              QStringLiteral("<InstanceID>0</InstanceID>"),
-             [this, done](bool ok, const QByteArray &body, int) {
-                 if (ok) {
+             [this, done, generation](bool ok, const QByteArray &body, int) {
+                 // A Play that landed while this answer was in flight (the
+                 // queue advancing on the very poll that asked) makes the
+                 // position the previous item's; applying it to the new
+                 // one could read as its end. A changed generation drops it.
+                 if (ok && generation == m_playGeneration) {
                      int rel = -1, duration = -1;
                      if (positionInfoFromXml(body, &rel, &duration))
                          applyPosition(rel >= 0 ? rel : m_positionSeconds, duration >= 0 ? duration : 0);
@@ -1910,7 +2255,8 @@ void Backend::fetchPositionInfo(const std::function<void()> &done) {
                  // the only way a refusing TV says so before anyone drags.
                  // Probing while paused or playing only; a live stream with
                  // no duration has nothing to drag to.
-                 if (m_seekState == SeekState::Unknown && m_durationSeconds > 0 && (m_playing || m_paused)) {
+                 if (generation == m_playGeneration && m_seekState == SeekState::Unknown && m_durationSeconds > 0
+                     && (m_playing || m_paused)) {
                      seekInternal(m_positionSeconds, true, [done](bool) { done(); });
                      return;
                  }
@@ -2018,26 +2364,39 @@ void Backend::refreshState() {
                      setState(State::Paused);
                  } else if (state == "STOPPED" || state == "NO_MEDIA_PRESENT") {
                      if (m_playing || m_paused) {
+                         const qint64 elapsedMs = m_playClock.isValid() ? m_playClock.elapsed() : -1;
                          const bool stoppedEarly =
                              m_sessionActive && !m_manualStop
-                             && stoppedRightAfterPlay(m_playClock.isValid() ? m_playClock.elapsed() : -1,
-                                                      m_positionSeconds);
+                             && stoppedRightAfterPlay(elapsedMs, m_positionSeconds);
+                         // With a queue showing, a stop at the item's end is
+                         // the item finishing, not a drop: advance (or end
+                         // the queue) instead of offering a conversion or
+                         // replaying the item that just played through.
+                         // Decided before resetPlaybackDetails zeroes the
+                         // position and duration it reads.
+                         const bool itemEnded =
+                             m_playing && m_sessionActive && !m_manualStop && !m_busy && !m_queue.isEmpty()
+                             && playlistItemEnded(m_positionSeconds, m_durationSeconds, elapsedMs);
                          m_playing = false;
                          m_paused = false;
                          emit playbackChanged();
                          resetPlaybackDetails();
-                         if (stoppedEarly)
-                             // Accepted at Play, dead within seconds at the
-                             // start: likely a codec the TV cannot decode.
-                             // Offer the conversion, but let the watchdog
-                             // replay below run anyway — a transient drop
-                             // right after Play recovers the same way, and
-                             // a confirmed PLAYING poll clears the offer.
-                             offerConversion();
-                         if (watchdogArmed)
-                             scheduleReconnect();
-                         else
-                             setState(State::Stopped);
+                         if (itemEnded) {
+                             advanceQueue();
+                         } else {
+                             if (stoppedEarly)
+                                 // Accepted at Play, dead within seconds at the
+                                 // start: likely a codec the TV cannot decode.
+                                 // Offer the conversion, but let the watchdog
+                                 // replay below run anyway — a transient drop
+                                 // right after Play recovers the same way, and
+                                 // a confirmed PLAYING poll clears the offer.
+                                 offerConversion();
+                             if (watchdogArmed)
+                                 scheduleReconnect();
+                             else
+                                 setState(State::Stopped);
+                         }
                      }
                  }
                  // Position and volume ride along with the transport poll, so

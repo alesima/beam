@@ -35,8 +35,9 @@ the TV already understands.
    Stremio** button (and a `/proc` scan of the player's command line) remains
    as the fallback for a player with no MPRIS presence, and finds the same
    media: a Stremio streaming-server URL (`http://127.0.0.1:11470/...`), any
-   other HTTP stream, a local file, or a playlist whose first entry is taken.
-   Any other direct URL can be pasted into the field instead, a
+   other HTTP stream, a local file, or a playlist file, which becomes the
+   queue described below. Any other direct URL (a remote `.m3u`/`.m3u8`
+   playlist URL included) can be pasted into the field instead, a
    local file can be picked with **Cast a file…** (Beam serves it itself),
    and a web page URL (YouTube and friends) is resolved to its direct stream
    with `yt-dlp` before casting.
@@ -58,7 +59,18 @@ the TV already understands.
    right after Play — Beam offers **Convert to MP4** in the same window;
    the click transcodes the original stream with `ffmpeg` to H.264 Main +
    AAC, serves the MP4 from Beam's own file server, and casts that.
-   Converting is opt-in only, shows its progress, and can be cancelled.
+   Converting is opt-in only, shows its progress, and can be cancelled. A
+   `.m3u`/`.m3u8` source — a local path or `file://` URL typed in, a remote
+   playlist URL, a file picked with **Cast a file…**, or a playlist file a
+   detected player was handed — becomes the **Queue** shown under the
+   transport controls and plays item by item: when the TV reports the
+   current item stopped at its end, Beam casts the next item with a fresh
+   `SetAVTransportURI` instead of replaying the finished one; at the last
+   item it simply stops. Items can be played now, moved up or down, or
+   removed in the list (the item on the TV cannot be removed while it
+   plays); **Pause** pauses the current item and **Stop** stops the queue.
+   A stop well before an item's end is still a drop, not an ending — the
+   watchdog reconnects the same item as before.
 4. **Skip the ritual next time.** Beam remembers the TVs it has found and
    the last 10 sources it successfully cast (URLs and files) in
    `history.json` in its app data folder (`~/.local/share/beam`). A known
@@ -125,7 +137,7 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
 | --- | --- |
 | `beam check` | Scan for a DLNA TV; exit 1 when none answers |
 | `beam source` | Print the Stremio stream VLC is playing |
-| `beam cast <url> [--convert]` | Play a URL on the TV (detects the stream when omitted); `--convert` transcodes a format-rejected stream to MP4 with ffmpeg first |
+| `beam cast <url> [--convert]` | Play a URL on the TV (detects the stream when omitted); `--convert` transcodes a format-rejected stream to MP4 with ffmpeg first; a `.m3u`/`.m3u8` file or URL casts item by item as a queue and this process stays alive advancing it |
 | `beam cast-screen` | Cast the screen to the TV (portal picker; Ctrl+C stops) |
 | `beam pause` | Pause or resume playback |
 | `beam stop` | Stop playback |
@@ -180,6 +192,14 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   address or its mDNS name. Turn it on, confirm it is on the same network,
   and press **Scan**; a TV found again at a new address updates its saved
   entry.
+- **"That playlist is empty or could not be read."** The `.m3u` source had
+  no playable entries (or, for a URL, could not be fetched). Check the file
+  or link — relative entries resolve against the playlist's own folder or
+  URL — and cast again.
+- **The queue does not advance.** Beam advances when the TV stops an item
+  at (or near) its reported end; a TV that reports no duration advances
+  once playback ran past the first seconds. A stop well before the end
+  reconnects the same item instead.
 - **Playback starts then stops.** The TV downloads from this machine; keep
   Stremio (and its streaming server) running while watching, and keep this
   machine awake. Check the firewall rule above if the TV never connects.
@@ -202,7 +222,8 @@ cmake --install build --prefix ~/.local   # install for this user (launcher)
 ```
 
 The logic lives in `src/backend.{h,cpp}` (discovery, stream detection, the
-DLNA calls, and the pure helpers for metadata/SOAP building), with
+DLNA calls, the pure helpers for metadata/SOAP building and playlist
+parsing, and the queue a playlist source becomes), with
 `src/dbusmpriswatcher.{h,cpp}` following VLC/mpv over MPRIS behind the
 `src/mpriswatcher.h` seam tests fake, screen casts split across
 `src/portalscreencapturer.{h,cpp}` (the portal picker, behind

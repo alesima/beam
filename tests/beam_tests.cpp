@@ -543,12 +543,65 @@ private slots:
             return Backend::detectStreamInProc(proc.path());
         };
         QCOMPARE(fakeProc("file", movie), movie);
-        QCOMPARE(fakeProc("playlist", playlist), QString("http://example.com/live/a.mp4"));
+        // A playlist handed to VLC is detected as the playlist itself, so
+        // the caller can expand it into the queue instead of one entry.
+        QCOMPARE(fakeProc("playlist", playlist), playlist);
         QCOMPARE(Backend::localMediaFromArgs({"vlc", dir.filePath("notes.txt")}), QString());
         QCOMPARE(Backend::mediaKindForPath(movie), QString("video"));
         QVERIFY(Backend::ytDlpArgs("https://www.youtube.com/watch?v=x").contains("--format"));
         QCOMPARE(Backend::ytDlpArgs("https://www.youtube.com/watch?v=x").last(),
                  QString("https://www.youtube.com/watch?v=x"));
+    }
+
+    void playlistParsingResolvesEntriesAndTitles() {
+        const QString content = "#EXTM3U\n"
+                                "#EXTINF:-1,First episode\nhttp://example.com/a/one.mp4\n"
+                                "\n# a comment\n"
+                                "#EXTINF:-1,Second\nrelative/two.mkv\n"
+                                "http://example.com/three\n"
+                                "#EXTINF:-1,Nested\nnested.m3u\n";
+        const auto fromDir = Backend::parsePlaylist(content.toUtf8(), "/shows");
+        QCOMPARE(fromDir.size(), 3);
+        QCOMPARE(fromDir.at(0).url, QString("http://example.com/a/one.mp4"));
+        QCOMPARE(fromDir.at(0).label, QString("First episode"));
+        QCOMPARE(fromDir.at(0).kind, QString("url"));
+        QCOMPARE(fromDir.at(1).url, QString("/shows/relative/two.mkv"));
+        QCOMPARE(fromDir.at(1).label, QString("Second"));
+        QCOMPARE(fromDir.at(1).kind, QString("file"));
+        // No title and no dotted file name: no label, like a bare stream.
+        QCOMPARE(fromDir.at(2).url, QString("http://example.com/three"));
+        QCOMPARE(fromDir.at(2).label, QString());
+        // The nested local playlist entry above was skipped, not queued.
+
+        const auto fromRemote = Backend::parsePlaylist(content.toUtf8(), "http://example.com/lists/list.m3u");
+        QCOMPARE(fromRemote.size(), 4);
+        QCOMPARE(fromRemote.at(1).url, QString("http://example.com/lists/relative/two.mkv"));
+        QCOMPARE(fromRemote.at(1).kind, QString("url"));
+        QCOMPARE(fromRemote.at(3).url, QString("http://example.com/lists/nested.m3u"));
+
+        QVERIFY(Backend::parsePlaylist("", "/shows").isEmpty());
+        QVERIFY(Backend::parsePlaylist("#EXTM3U\n# only comments\n", "/shows").isEmpty());
+        QVERIFY(Backend::isPlaylistSource("/shows/list.m3u"));
+        QVERIFY(Backend::isPlaylistSource("file:///shows/list.m3u8"));
+        QVERIFY(Backend::isPlaylistSource("http://example.com/list.m3u?token=1"));
+        QVERIFY(!Backend::isPlaylistSource("http://example.com/movie.mp4"));
+        QVERIFY(!Backend::isPlaylistSource("/shows/movie.mp4"));
+    }
+
+    void queueItemEndDecisions() {
+        // Reached the end of a known duration: finished, however it got there.
+        QVERIFY(Backend::playlistItemEnded(5400, 5400, 60000));
+        QVERIFY(Backend::playlistItemEnded(5396, 5400, 1000));
+        // Stopped well before a known end: a drop, not the end.
+        QVERIFY(!Backend::playlistItemEnded(754, 5400, 60000));
+        QVERIFY(!Backend::playlistItemEnded(754, 5400, 1000));
+        // Dead at the start with no duration: the early codec stop.
+        QVERIFY(!Backend::playlistItemEnded(0, 0, 1000));
+        QVERIFY(!Backend::playlistItemEnded(5, 0, 1000));
+        // No duration, but past the early-stop window: played through.
+        QVERIFY(Backend::playlistItemEnded(0, 0, 20000));
+        QVERIFY(Backend::playlistItemEnded(754, 0, 20000));
+        QVERIFY(Backend::playlistItemEnded(754, 0, 1000));
     }
 
     void fileServerServesRangesAndDlnaHeaders() {
@@ -902,6 +955,258 @@ private slots:
         QVERIFY(!backend.reconnecting());
         QVERIFY(!backend.playing() && !backend.paused());
     }
+    void queueCastsItemByItemAndEndsStopped() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString port = QString::number(tv.server.serverPort());
+        const QString playlist = dir.filePath("list.m3u");
+        QVERIFY(write(playlist, ("#EXTM3U\n#EXTINF:-1,First episode\nhttp://127.0.0.1:" + port
+                                    + "/one.mp4\n#EXTINF:-1,Second episode\nhttp://127.0.0.1:"
+                                    + port + "/two.mp4\n")
+                                   .toUtf8()));
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl(playlist);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        QCOMPARE(backend.queue().size(), 2);
+        QCOMPARE(backend.queueIndex(), 0);
+        QCOMPARE(backend.queue().at(0).toMap().value("label").toString(), QString("First episode"));
+        QVERIFY(backend.queue().at(0).toMap().value("current").toBool());
+        QVERIFY(tv.lastSetBody.contains("/one.mp4"));
+
+        // The playing item cannot be removed from under the TV.
+        backend.removeFromQueue(0);
+        QCOMPARE(backend.queue().size(), 2);
+
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+
+        // The item plays through to its end (a poll while still PLAYING
+        // learns the near-end position the advance decision reads), then
+        // the TV stops: the queue advances with a fresh SetAVTransportURI
+        // for the second item.
+        tv.positionSeconds = tv.durationSeconds;
+        {
+            QSignalSpy refreshed(&backend, &Backend::actionFinished);
+            backend.refreshState();
+            QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+        }
+        QCOMPARE(backend.positionSeconds(), tv.durationSeconds);
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.queueIndex() == 1 && backend.playing(), 8000);
+        QCOMPARE(tv.actions.count("Play"), 2);
+        QVERIFY(tv.lastSetBody.contains("/two.mp4"));
+        QVERIFY(backend.queue().at(1).toMap().value("current").toBool());
+        QVERIFY(!backend.queue().at(0).toMap().value("current").toBool());
+
+        // Pause and resume still act on the current item alone.
+        backend.pauseToggle();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.paused() && backend.queueIndex() == 1, 8000);
+        backend.pauseToggle();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing() && backend.queueIndex() == 1, 8000);
+
+        // The last item ends: the queue stops instead of replaying it.
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        QCOMPARE(backend.statusText(), QString("Stopped."));
+        QCOMPARE(backend.queueIndex(), 1);
+        QTest::qWait(800);
+        QCOMPARE(tv.actions.count("Play"), 3); // cast, advance, resume
+        QCOMPARE(tv.actions.count("SetAVTransportURI"), 2);
+    }
+
+    void queueStopStopsTheQueue() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString port = QString::number(tv.server.serverPort());
+        const QString playlist = dir.filePath("list.m3u");
+        QVERIFY(write(playlist,
+                      ("#EXTM3U\nhttp://127.0.0.1:" + port + "/one.mp4\nhttp://127.0.0.1:" + port + "/two.mp4\n")
+                          .toUtf8()));
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl(playlist);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+
+        // A manual stop stops the queue: a later STOPPED report (the tail
+        // of that stop) advances nothing and replays nothing.
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTest::qWait(600);
+        QCOMPARE(backend.queueIndex(), 0);
+        QCOMPARE(tv.actions.count("Play"), 1);
+        QCOMPARE(backend.statusText(), QString("Stopped."));
+    }
+
+    void queueReconnectsSameItemAfterMidItemDrop() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString port = QString::number(tv.server.serverPort());
+        const QString playlist = dir.filePath("list.m3u");
+        QVERIFY(write(playlist,
+                      ("#EXTM3U\nhttp://127.0.0.1:" + port + "/one.mp4\nhttp://127.0.0.1:" + port + "/two.mp4\n")
+                          .toUtf8()));
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setWatchdogForTest(3, 300);
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl(playlist);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+
+        // Stopped well before the item's end (the fake TV sits at 754 of
+        // 5400 s): a drop, so the watchdog replays this item rather than
+        // the queue skipping the episode.
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.reconnecting(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing() && tv.actions.count("SetAVTransportURI") == 2, 8000);
+        QCOMPARE(backend.queueIndex(), 0);
+        QVERIFY(tv.lastSetBody.contains("/one.mp4"));
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void remotePlaylistFetchesIntoAQueue() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString tvPort = QString::number(tv.server.serverPort());
+        const QByteArray content = ("#EXTM3U\n#EXTINF:-1,Remote one\nhttp://127.0.0.1:" + tvPort
+                                    + "/one.mp4\n#EXTINF:-1,Remote two\nhttp://127.0.0.1:" + tvPort + "/two.mp4\n")
+                                       .toUtf8();
+        // A stand-in playlist host: whatever arrives gets the playlist.
+        QTcpServer playlistServer;
+        QVERIFY(playlistServer.listen(QHostAddress::LocalHost, 0));
+        connect(&playlistServer, &QTcpServer::newConnection, [&playlistServer, content] {
+            while (auto *socket = playlistServer.nextPendingConnection()) {
+                connect(socket, &QTcpSocket::readyRead, &playlistServer, [socket, content] {
+                    socket->readAll();
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: "
+                                  + QByteArray::number(content.size()) + "\r\nConnection: close\r\n\r\n" + content);
+                    connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                    socket->disconnectFromHost();
+                });
+            }
+        });
+
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(playlistServer.serverPort()) + "/list.m3u");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        QCOMPARE(backend.queue().size(), 2);
+        QCOMPARE(backend.queue().at(0).toMap().value("label").toString(), QString("Remote one"));
+        QVERIFY(tv.lastSetBody.contains("/one.mp4"));
+        waitForCastRefreshToSettle(backend);
+        backend.setMonitoring(false);
+
+        // And it advances like a local queue when the item ends.
+        tv.positionSeconds = tv.durationSeconds;
+        {
+            QSignalSpy refreshed(&backend, &Backend::actionFinished);
+            backend.refreshState();
+            QTRY_VERIFY_WITH_TIMEOUT(refreshed.count() > 0, 8000);
+        }
+        tv.transportState = "STOPPED";
+        backend.refreshState();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.queueIndex() == 1 && backend.playing(), 8000);
+        QVERIFY(tv.lastSetBody.contains("/two.mp4"));
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void emptyPlaylistReportsAnError() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString playlist = dir.filePath("empty.m3u");
+        QVERIFY(write(playlist, "#EXTM3U\n# nothing playable in here\n"));
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl(playlist);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.statusText() == "That playlist is empty or could not be read.", 8000);
+        QVERIFY(!backend.busy());
+        QVERIFY(backend.queue().isEmpty());
+        QVERIFY(!tv.actions.contains("Play"));
+    }
+
+    void queueRemoveReorderAndPlay() {
+        QTemporaryDir dir;
+        FakeTv tv;
+        QVERIFY(tv.start());
+        const QString port = QString::number(tv.server.serverPort());
+        const QString playlist = dir.filePath("list.m3u");
+        QVERIFY(write(playlist, ("#EXTM3U\n#EXTINF:-1,Alpha\nhttp://127.0.0.1:" + port
+                                    + "/a.mp4\n#EXTINF:-1,Beta\nhttp://127.0.0.1:"
+                                    + port + "/b.mp4\n#EXTINF:-1,Gamma\nhttp://127.0.0.1:" + port + "/c.mp4\n")
+                                   .toUtf8()));
+        FakeMprisWatcher watcher;
+        Backend backend(nullptr, &watcher, dir.filePath("history.json"));
+        watcher.play("file://" + playlist);
+        QCOMPARE(backend.queue().size(), 3);
+        QCOMPARE(backend.queueIndex(), 0);
+        QVERIFY(backend.streamDetected());
+        auto labels = [&backend] {
+            QStringList names;
+            for (const QVariant &item : backend.queue())
+                names << item.toMap().value("label").toString();
+            return names;
+        };
+        QCOMPARE(labels(), (QStringList{"Alpha", "Beta", "Gamma"}));
+
+        // Reordering keeps the current item current, wherever it lands.
+        backend.moveQueueItem(2, 0);
+        QCOMPARE(labels(), (QStringList{"Gamma", "Alpha", "Beta"}));
+        QCOMPARE(backend.queueIndex(), 1);
+        backend.moveQueueItem(1, 2);
+        QCOMPARE(labels(), (QStringList{"Gamma", "Beta", "Alpha"}));
+        QCOMPARE(backend.queueIndex(), 2);
+        backend.moveQueueItem(-1, 0);
+        backend.moveQueueItem(0, 99);
+        QCOMPARE(labels(), (QStringList{"Gamma", "Beta", "Alpha"}));
+
+        // Playing an item casts it now and makes it current.
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.playQueueItem(0);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing() && backend.queueIndex() == 0, 8000);
+        QVERIFY(tv.lastSetBody.contains("/c.mp4"));
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+
+        // Removing before the current item shifts the index with it;
+        // removing the current while stopped adopts the item that takes
+        // its place as the source, without casting.
+        backend.moveQueueItem(0, 2);
+        QCOMPARE(labels(), (QStringList{"Beta", "Alpha", "Gamma"}));
+        QCOMPARE(backend.queueIndex(), 2);
+        backend.removeFromQueue(0);
+        QCOMPARE(labels(), (QStringList{"Alpha", "Gamma"}));
+        QCOMPARE(backend.queueIndex(), 1);
+        backend.removeFromQueue(1);
+        QCOMPARE(labels(), (QStringList{"Alpha"}));
+        QCOMPARE(backend.queueIndex(), 0);
+        QVERIFY(backend.sourceUrl().contains("/a.mp4"));
+        backend.removeFromQueue(99);
+        QCOMPARE(backend.queue().size(), 1);
+        backend.removeFromQueue(0);
+        QVERIFY(backend.queue().isEmpty());
+        QCOMPARE(backend.queueIndex(), -1);
+    }
+
     void codecRejectionAndEarlyStopDecisions() {
         // 714/716 on Set or Play is the TV rejecting the format; other
         // errors are transitions and transport trouble, never an offer.
@@ -1931,6 +2236,62 @@ private slots:
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, cancelCenter.toPoint());
         QTRY_VERIFY_WITH_TIMEOUT(!backend.converting() && !backend.busy(), 8000);
         QTRY_VERIFY(!convertButton->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowShowsQueueAndEditsIt() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        const QString playlist = dir.filePath("list.m3u");
+        QVERIFY(write(playlist, "#EXTM3U\n#EXTINF:-1,Alpha\nhttp://example.com/a.mp4\n"
+                                "#EXTINF:-1,Beta\nhttp://example.com/b.mp4\n"
+                                "#EXTINF:-1,Gamma\nhttp://example.com/c.mp4\n"));
+        FakeMprisWatcher watcher;
+        Backend backend(nullptr, &watcher, dir.filePath("history.json"));
+        watcher.play("file://" + playlist);
+        QCOMPARE(backend.queue().size(), 3);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // The detected playlist shows as the queue, three items in it.
+        auto *queueList = item(window->contentItem(), "queueList");
+        QVERIFY(queueList);
+        QTRY_VERIFY(queueList->property("visible").toBool());
+        QTRY_COMPARE(queueList->property("count").toInt(), 3);
+
+        // The first row's Up is disabled (nothing above it); its Remove
+        // works while stopped and drops the row.
+        auto *upButton = item(window->contentItem(), "queueUpButton");
+        QVERIFY(upButton);
+        QTRY_VERIFY(!upButton->property("enabled").toBool());
+        auto *removeButton = item(window->contentItem(), "queueRemoveButton");
+        QVERIFY(removeButton);
+        QTRY_VERIFY(removeButton->property("enabled").toBool());
+        const QPointF removeCenter =
+            removeButton->mapToScene(QPointF(removeButton->width() / 2, removeButton->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, removeCenter.toPoint());
+        QTRY_COMPARE(queueList->property("count").toInt(), 2);
+        QCOMPARE(backend.queue().size(), 2);
+        QCOMPARE(backend.queue().at(0).toMap().value("label").toString(), QString("Beta"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

@@ -86,6 +86,8 @@ PortalFileFilter mediaFilter() {
             {0, QStringLiteral("*.mpeg")},
             {0, QStringLiteral("*.mpg")},
             {0, QStringLiteral("*.webm")},
+            {0, QStringLiteral("*.m3u")},
+            {0, QStringLiteral("*.m3u8")},
         },
     };
 }

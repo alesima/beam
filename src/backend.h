@@ -33,7 +33,10 @@ class QTimer;
 // new stream there replaces the source here without a click (the /proc scan
 // stays as the manual fallback), and optionally goes straight to the TV.
 // Localhost URLs are rewritten to this machine's LAN address so the TV can
-// reach them.
+// reach them. A .m3u/.m3u8 source (typed, picked, or detected from a player
+// handed a playlist file) becomes the queue the window shows: items cast
+// one after another, advancing on the transport poll when the TV reports
+// the current item ended.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
@@ -60,6 +63,8 @@ class Backend : public QObject {
     Q_PROPERTY(int selectedTvIndex READ selectedTvIndex NOTIFY historyChanged)
     Q_PROPERTY(bool selectedTvUnavailable READ selectedTvUnavailable NOTIFY historyChanged)
     Q_PROPERTY(bool screenCasting READ screenCasting NOTIFY screenCastingChanged)
+    Q_PROPERTY(QVariantList queue READ queue NOTIFY queueChanged)
+    Q_PROPERTY(int queueIndex READ queueIndex NOTIFY queueChanged)
     Q_PROPERTY(bool convertOffered READ convertOffered NOTIFY convertOfferedChanged)
     Q_PROPERTY(bool converting READ converting NOTIFY convertingChanged)
     Q_PROPERTY(int convertProgress READ convertProgress NOTIFY convertProgressChanged)
@@ -138,6 +143,13 @@ public:
     bool converting() const { return m_converting; }
     // Percent converted, 0 to 100; -1 while the fraction is unknown.
     int convertProgress() const { return m_convertProgress; }
+    // The playback queue: the items of the last playlist adopted as the
+    // source, in play order, each a map with url, label, kind and current.
+    // Empty when the source is a single stream or file.
+    QVariantList queue() const;
+    // Index of the queue item cast now (or last cast), -1 with no queue.
+    int queueIndex() const { return m_queueIndex; }
+    bool hasQueue() const { return !m_queue.isEmpty(); }
 
     // Test and CLI seam: point at a known renderer description URL instead of
     // scanning. The name and model still come from the description itself
@@ -171,6 +183,14 @@ public:
     Q_INVOKABLE void convertToMp4();
     // Cancels a running conversion and drops its partial output.
     Q_INVOKABLE void cancelConvert();
+    // Queue editing, from the window's queue list. Removing the item that
+    // is playing or paused is refused while it plays (it stays until the
+    // user stops or pauses past it); every other removal and reorder is
+    // allowed at any time and keeps the current item current.
+    Q_INVOKABLE void removeFromQueue(int index);
+    Q_INVOKABLE void moveQueueItem(int from, int to);
+    // Casts a queue item now, making it the current one.
+    Q_INVOKABLE void playQueueItem(int index);
 
     // Pure helpers, tested without any device.
     static QString mimeForUrl(const QUrl &url);
@@ -207,6 +227,21 @@ public:
     // the other codec rejection: the TV accepted the URI, tried to decode,
     // and quit. A stop after real playback is the watchdog's business.
     static bool stoppedRightAfterPlay(qint64 elapsedMs, int positionSeconds);
+    // Parses .m3u/.m3u8 content into queue items. `base` resolves relative
+    // entries: a playlist URL for a remote playlist, the playlist file's
+    // directory for a local one. #EXTINF titles name their entry; a local
+    // entry pointing at another playlist file is skipped (it is not a
+    // playable item).
+    static QList<History::RecentSource> parsePlaylist(const QByteArray &content, const QString &base);
+    static QList<History::RecentSource> playlistItemsFromFile(const QString &path);
+    // True for a .m3u/.m3u8 source: a local path, a file:// URL, or an
+    // http(s) URL whose path ends in one of those suffixes.
+    static bool isPlaylistSource(const QString &source);
+    // The end-of-item decision, pure: a stop is the item finishing (rather
+    // than a drop mid-item or a format the TV cannot decode) when the
+    // position reached the reported duration, or, with no usable duration,
+    // when playback ran past the early-stop window.
+    static bool playlistItemEnded(int positionSeconds, int durationSeconds, qint64 elapsedMs);
 
 signals:
     void busyChanged();
@@ -226,6 +261,7 @@ signals:
     void screenCastingChanged();
     void scanFinished(bool found);
     void castFinished(bool ok);
+    void queueChanged();
     void convertOfferedChanged();
     void convertingChanged();
     void convertProgressChanged();
@@ -318,6 +354,23 @@ private:
     void scheduleReconnect();
     void startReconnectAttempt();
     void reconnectFailed();
+    // Adopts a whole playlist as the queue and makes its first item the
+    // source (serving it first when it is a file). False when the playlist
+    // is empty or its first item cannot be served.
+    bool setQueue(const QList<History::RecentSource> &items);
+    // Makes the queue item at `index` the source, serving it first when it
+    // is a local file. False when the item cannot be served.
+    bool adoptQueueItem(int index);
+    // Advances to the next playable queue item and casts it. With no next
+    // item the queue ends stopped; items that cannot be served (a local
+    // file gone since the playlist was read) are skipped.
+    bool advanceQueue();
+    // The cast() playlist step: expands a .m3u/.m3u8 source into the queue.
+    // True when cast() must stop here (a remote fetch is running, or a
+    // failure already reported itself); false when a local playlist was
+    // expanded synchronously and cast() should fall through to the first
+    // item now showing as the source.
+    bool expandPlaylistForCast();
 
     QNetworkAccessManager *m_net = nullptr;
     QUdpSocket *m_ssdp = nullptr;
@@ -396,8 +449,21 @@ private:
     History::RecentSource m_convertSource;
     QString m_convertOutput;
     // When the current playback's Play succeeded; the early-stop decision
-    // measures from here, never from a later confirming poll.
+    // measures from here, never from a later confirming poll. The generation
+    // counts successful Plays, so a poll chain started for the previous
+    // item cannot apply its stale position to the next one.
     QElapsedTimer m_playClock;
+    int m_playGeneration = 0;
+    // The queue: items of the last playlist adopted as the source. A new
+    // source typed, detected or picked outside the queue clears it (see
+    // setSourceUrl); queue adoption sets the source under the flag below.
+    QList<History::RecentSource> m_queue;
+    int m_queueIndex = -1;
+    bool m_adoptingQueueItem = false;
+    // Nested remote playlists being expanded for one cast (a playlist whose
+    // first entry is another playlist); a self-referencing pair of remote
+    // playlists must end in the empty-playlist error, not a fetch loop.
+    int m_playlistDepth = 0;
     State m_state = State::Idle;
     int m_errorCode = 0;
     QString m_statusText;
