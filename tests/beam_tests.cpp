@@ -999,8 +999,14 @@ private slots:
         QVERIFY(tv.lastSetBody.contains("/subtitle.srt"));
         QVERIFY(tv.lastSetBody.contains("text/srt"));
         QVERIFY(tv.lastSetBody.contains("CaptionInfoEx"));
+        // Let the cast's confirming refresh finish, or stop() lands while
+        // the cast is still busy and is dropped without reaching the TV.
+        waitForCastRefreshToSettle(backend);
         backend.stop();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
+        // The stop's confirming poll outlives the Stop itself; a cast
+        // started while it is in flight would be dropped as busy.
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.busy(), 8000);
 
         // Without a companion beside the file, the cast offers none.
         const QString bare = dir.filePath("bare.mp4");
@@ -1012,6 +1018,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
         QVERIFY(!tv.lastSetBody.contains("CaptionInfoEx"));
         QVERIFY(!tv.lastSetBody.contains("/subtitle.srt"));
+        waitForCastRefreshToSettle(backend);
         backend.stop();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
     }
