@@ -59,6 +59,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool seekSupported READ seekSupported NOTIFY seekSupportedChanged)
     Q_PROPERTY(bool autoCast READ autoCast WRITE setAutoCast NOTIFY autoCastChanged)
     Q_PROPERTY(QVariantList knownTvs READ knownTvs NOTIFY historyChanged)
+    Q_PROPERTY(QVariantList discoveredTvs READ discoveredTvs NOTIFY discoveredTvsChanged)
     Q_PROPERTY(QVariantList recentSources READ recentSources NOTIFY historyChanged)
     Q_PROPERTY(int selectedTvIndex READ selectedTvIndex NOTIFY historyChanged)
     Q_PROPERTY(bool selectedTvUnavailable READ selectedTvUnavailable NOTIFY historyChanged)
@@ -133,6 +134,7 @@ public:
     void setAutoCast(bool on);
     QString tvDescriptionUrl() const { return m_descriptionUrl; }
     QVariantList knownTvs() const;
+    QVariantList discoveredTvs() const;
     QVariantList recentSources() const;
     int selectedTvIndex() const;
     bool selectedTvUnavailable() const;
@@ -175,6 +177,8 @@ public:
     Q_INVOKABLE void setMonitoring(bool active);
     Q_INVOKABLE void refreshState();
     Q_INVOKABLE void selectKnownTv(int index);
+    Q_INVOKABLE void addTv(const QString &descriptionUrl);
+    Q_INVOKABLE void setTvSelected(int index, bool selected);
     Q_INVOKABLE void castRecent(int index);
     Q_INVOKABLE void clearRecents();
     // Converts the source whose cast the TV rejected to H.264/AAC MP4,
@@ -266,6 +270,7 @@ signals:
     void positionChanged();
     void seekSupportedChanged();
     void historyChanged();
+    void discoveredTvsChanged();
     void screenCastingChanged();
     void scanFinished(bool found);
     void castFinished(bool ok);
@@ -344,6 +349,28 @@ private:
     void verifySelectedTv(bool scanOnFailure);
     void adoptDescription(const QString &url, const QString &name, const QString &model, const QString &control);
     void markTvUnavailable(const QString &url);
+    struct TvTarget {
+        QString descriptionUrl;
+        QString name;
+        QString model;
+        QString controlUrl;
+        QString renderingControlUrl;
+        QString status;
+        bool selected = true;
+    };
+    TvTarget *findTarget(const QString &url);
+    void registerDiscoveredTv(const QString &url, const QString &name, const QString &model,
+                              const QString &control, const QString &renderingControl);
+    void setTargetStatus(const QString &url, const QString &status);
+    QString targetFailureStatus(const QByteArray &body) const;
+    QList<TvTarget> selectedExtraTvs() const;
+    bool primaryIsSelected() const;
+    void fetchDiscoveredDescription(const QUrl &url, const std::function<void(bool)> &done);
+    void castToSelectedExtras(const QString &inner);
+    void castToExtraTv(TvTarget tv, const QString &inner);
+    void pauseSelectedExtras(const QString &action);
+    void stopSelectedExtras();
+    void stopExtraTv(TvTarget tv);
     void captureCastSource();
     // The source as the user asked for it, before serving or resolving
     // rewrote the URL; for a converted cast, the pre-conversion source.
@@ -389,6 +416,8 @@ private:
     QTimer *m_ssdpTimer = nullptr;
     QTimer *m_poll = nullptr;
     QTimer *m_watchdogTimer = nullptr;
+    QList<TvTarget> m_targets;
+    bool m_scanFoundAny = false;
     QList<QNetworkReply *> m_scanReplies;
     QStringList m_scanQueue;
     int m_scanInFlight = 0;

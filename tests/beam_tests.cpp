@@ -96,6 +96,7 @@ struct FakeTv {
     // error instead of succeeding: a TV rejecting the stream's format.
     int setRejectionsRemaining = 0;
     int setRejectionCode = 716;
+    QString friendlyName = "[TV] Samsung 7 Series (43)";
     int playRejectionsRemaining = 0;
     int playRejectionCode = 716;
     QMap<QTcpSocket *, QByteArray> buffers;
@@ -154,7 +155,7 @@ struct FakeTv {
         if (headers.startsWith("GET")) {
             body = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device>"
                    "<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>"
-                   "<friendlyName>[TV] Samsung 7 Series (43)</friendlyName>"
+                   "<friendlyName>" + friendlyName + "</friendlyName>"
                    "<manufacturer>Samsung Electronics</manufacturer>"
                    "<modelName>UN43NU7100</modelName>"
                    "<serviceList><service>"
@@ -374,6 +375,14 @@ public:
 private:
     QVariantMap m_metadata;
 };
+
+QString tvStatusOf(const QVariantList &tvs, const QString &name) {
+    for (const QVariant &entry : tvs) {
+        if (entry.toMap().value("name").toString() == name)
+            return entry.toMap().value("status").toString();
+    }
+    return {};
+}
 
 QJsonObject readCatalog(const QString &path) {
     QFile file(path);
@@ -805,6 +814,71 @@ private slots:
 
         backend.stop();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+    }
+
+    void castPauseStopApplyToEveryCheckedTv() {
+        QTemporaryDir dir;
+        FakeTv livingRoom;
+        livingRoom.friendlyName = "Living Room TV";
+        QVERIFY(livingRoom.start());
+        FakeTv bedroom;
+        bedroom.friendlyName = "Bedroom TV";
+        QVERIFY(bedroom.start());
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(livingRoom.descriptionUrl());
+        backend.addTv(bedroom.descriptionUrl());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.discoveredTvs().size(), 2, 8000);
+        QVERIFY(backend.discoveredTvs().at(1).toMap().value("selected").toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.discoveredTvs().at(1).toMap().value("name").toString(), QString("Bedroom TV"), 8000);
+        auto tvStatus = [&backend](const QString &name) { return tvStatusOf(backend.discoveredTvs(), name); };
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(livingRoom.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(livingRoom.actions.contains("Play") && bedroom.actions.contains("Play"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tvStatus("Living Room TV") == "Playing on Living Room TV", 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tvStatus("Bedroom TV") == "Playing on Bedroom TV", 8000);
+        backend.pauseToggle();
+        QTRY_VERIFY_WITH_TIMEOUT(livingRoom.actions.contains("Pause") && bedroom.actions.contains("Pause"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.paused(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tvStatus("Bedroom TV") == "Paused on Bedroom TV", 8000);
+        backend.pauseToggle();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.playing() && bedroom.actions.count("Play") == 2, 8000);
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(livingRoom.actions.contains("Stop") && bedroom.actions.contains("Stop"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tvStatus("Bedroom TV") == "Stopped.", 8000);
+    }
+
+    void oneTvFailureDoesNotBlockTheOtherAndUncheckedTvIsSkipped() {
+        QTemporaryDir dir;
+        FakeTv livingRoom;
+        livingRoom.friendlyName = "Living Room TV";
+        QVERIFY(livingRoom.start());
+        FakeTv bedroom;
+        bedroom.friendlyName = "Bedroom TV";
+        bedroom.setRejectionsRemaining = 99;
+        QVERIFY(bedroom.start());
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(livingRoom.descriptionUrl());
+        backend.addTv(bedroom.descriptionUrl());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.discoveredTvs().size(), 2, 8000);
+        auto tvStatus = [&backend](const QString &name) { return tvStatusOf(backend.discoveredTvs(), name); };
+        backend.setSourceUrl("http://127.0.0.1:" + QString::number(livingRoom.server.serverPort()) + "/token/0?");
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(livingRoom.actions.contains("Play") && backend.playing(), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tvStatus("Bedroom TV") == "The TV returned error 716.", 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tvStatus("Living Room TV") == "Playing on Living Room TV", 8000);
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
+        const int bedroomSets = bedroom.actions.count("SetAVTransportURI");
+        backend.setTvSelected(1, false);
+        QVERIFY(!backend.discoveredTvs().at(1).toMap().value("selected").toBool());
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(livingRoom.actions.count("Play") == 2, 8000);
+        QTest::qWait(300);
+        QCOMPARE(bedroom.actions.count("SetAVTransportURI"), bedroomSets);
+        backend.stop();
         QTRY_VERIFY_WITH_TIMEOUT(!backend.playing() && !backend.paused(), 8000);
     }
 
@@ -2259,6 +2333,9 @@ private slots:
         QVERIFY(tvCombo);
         QCOMPARE(tvCombo->property("count").toInt(), 1);
         QCOMPARE(tvCombo->property("currentIndex").toInt(), 0);
+        auto *tvSelectBox = item(window->contentItem(), "tvSelectBox");
+        QVERIFY(tvSelectBox);
+        QVERIFY(tvSelectBox->property("checked").toBool());
         auto *recentCastButton = item(window->contentItem(), "recentCastButton");
         QVERIFY(recentCastButton);
         const int plays = tv.actions.count("Play");

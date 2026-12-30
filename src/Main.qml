@@ -140,6 +140,44 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
             }
 
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: backend.discoveredTvs.length > 0
+                spacing: 4
+
+                Label { text: qsTr("TV"); font.bold: true }
+                Repeater {
+                    model: backend.discoveredTvs
+
+                    delegate: RowLayout {
+                        required property int index
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        CheckBox {
+                            objectName: "tvSelectBox"
+                            checked: modelData.selected
+                            enabled: !backend.busy && !backend.playing && !backend.paused
+                            focusPolicy: Qt.NoFocus
+                            Material.roundedScale: theme.radius
+                            onToggled: backend.setTvSelected(index, checked)
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.name
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            visible: modelData.status !== ""
+                            text: modelData.status
+                            color: theme.colors.muted || theme.foreground
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+            }
+
             TextField {
                 id: urlField
                 objectName: "urlField"

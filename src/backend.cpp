@@ -154,6 +154,10 @@ Backend::Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capt
     });
     connect(m_ssdpTimer, &QTimer::timeout, this, [this] {
         m_scanIsSsdpPhase = false;
+        if (m_scanFoundAny) {
+            finishScan(true);
+            return;
+        }
         // No multicast answer (many routers block client-to-client multicast):
         // probe the subnet directly at the description URL Samsung TVs use.
         const QString local = lanIpv4();
@@ -186,10 +190,7 @@ Backend::Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capt
             const auto match = location.match(response);
             if (match.hasMatch()) {
                 const QUrl url(match.captured(1).trimmed());
-                fetchDescription(url, [this](bool found) {
-                    if (found)
-                        finishScan(true);
-                });
+                fetchDiscoveredDescription(url, [this](bool found) { m_scanFoundAny = m_scanFoundAny || found; });
             }
         }
     });
@@ -202,6 +203,7 @@ Backend::Backend(FilePicker *picker, MprisWatcher *watcher, ScreenCapturer *capt
         m_tvModel = tv.model;
         m_tvFound = true;
         m_state = State::Ready;
+        registerDiscoveredTv(tv.descriptionUrl, tv.name, tv.model, {}, {});
     }
     refreshStatus();
 }
@@ -327,6 +329,8 @@ void Backend::refreshStatus() {
             text = tr("Screen capture is unavailable or failed.");
         else if (m_errorCode == -25)
             text = tr("That playlist is empty or could not be read.");
+        else if (m_errorCode == -26)
+            text = tr("No TV is selected. Check a TV first.");
         else
             text = tr("Something went wrong. Check that the TV is on and on the same network.");
         break;
@@ -371,6 +375,7 @@ void Backend::setDescriptionUrl(const QString &url) {
         m_tvName = url;
     emit tvChanged();
     emit historyChanged();
+    registerDiscoveredTv(m_descriptionUrl, m_tvName, m_tvModel, {}, {});
 }
 
 void Backend::setSourceLabel(const QString &label) {
@@ -392,6 +397,32 @@ QVariantList Backend::knownTvs() const {
                                 {"selected", !m_descriptionUrl.isEmpty() && tv.descriptionUrl == m_descriptionUrl}});
     }
     return list;
+}
+
+QVariantList Backend::discoveredTvs() const {
+    QVariantList list;
+    for (const TvTarget &tv : m_targets) {
+        list.append(QVariantMap{{"name", tv.name}, {"model", tv.model}, {"descriptionUrl", tv.descriptionUrl},
+                                {"selected", tv.selected}, {"status", tv.status}});
+    }
+    return list;
+}
+
+void Backend::addTv(const QString &descriptionUrl) {
+    const QString url = descriptionUrl.trimmed();
+    if (url.isEmpty())
+        return;
+    registerDiscoveredTv(url, {}, {}, {}, {});
+    fetchDiscoveredDescription(QUrl(url), [](bool) {});
+}
+
+void Backend::setTvSelected(int index, bool selected) {
+    if (index < 0 || index >= m_targets.size() || m_playing || m_paused)
+        return;
+    if (m_targets.at(index).selected == selected)
+        return;
+    m_targets[index].selected = selected;
+    emit discoveredTvsChanged();
 }
 
 QVariantList Backend::recentSources() const {
@@ -439,6 +470,7 @@ void Backend::selectKnownTv(int index) {
     m_tvFound = true;
     emit tvChanged();
     emit historyChanged();
+    registerDiscoveredTv(m_descriptionUrl, m_tvName, m_tvModel, {}, {});
     refreshStatus();
     verifySelectedTv(false);
 }
@@ -1151,6 +1183,9 @@ void Backend::fetchDescription(const QUrl &url, const std::function<void(bool)> 
             done(false);
             return;
         }
+        if (!m_descriptionUrl.isEmpty() && m_descriptionUrl != url.toString() && name == m_tvName)
+            m_targets.removeIf([this](const TvTarget &tv) { return tv.descriptionUrl == m_descriptionUrl; });
+        registerDiscoveredTv(url.toString(), name, model, control, renderingControl);
         adoptDescription(url.toString(), name, model, control);
         m_renderingControlUrl = renderingControl.isEmpty() ? QString() : url.resolved(QUrl(renderingControl)).toString();
         applyVolume(0, false);
@@ -1182,6 +1217,85 @@ void Backend::markTvUnavailable(const QString &url) {
     m_tvAvailability[url] = "unavailable";
     emit historyChanged();
     refreshStatus();
+}
+
+Backend::TvTarget *Backend::findTarget(const QString &url) {
+    for (TvTarget &tv : m_targets) {
+        if (tv.descriptionUrl == url)
+            return &tv;
+    }
+    return nullptr;
+}
+
+void Backend::registerDiscoveredTv(const QString &url, const QString &name, const QString &model,
+                                   const QString &control, const QString &renderingControl) {
+    const QString resolvedControl = control.isEmpty() ? QString() : QUrl(url).resolved(QUrl(control)).toString();
+    const QString resolvedRendering = renderingControl.isEmpty() ? QString()
+                                        : QUrl(url).resolved(QUrl(renderingControl)).toString();
+    TvTarget *tv = findTarget(url);
+    if (!tv) {
+        m_targets.append({url, name.isEmpty() ? url : name, model, resolvedControl, resolvedRendering, {}, true});
+        m_tvAvailability[url] = "available";
+        emit discoveredTvsChanged();
+        return;
+    }
+    const QString newName = name.isEmpty() ? tv->name : name;
+    const QString newModel = model.isEmpty() ? tv->model : model;
+    const QString newControl = resolvedControl.isEmpty() ? tv->controlUrl : resolvedControl;
+    const QString newRendering = resolvedRendering.isEmpty() ? tv->renderingControlUrl : resolvedRendering;
+    const bool changed = newName != tv->name || newModel != tv->model || newControl != tv->controlUrl
+                         || newRendering != tv->renderingControlUrl;
+    tv->name = newName;
+    tv->model = newModel;
+    tv->controlUrl = newControl;
+    tv->renderingControlUrl = newRendering;
+    m_tvAvailability[url] = "available";
+    if (changed)
+        emit discoveredTvsChanged();
+}
+
+void Backend::setTargetStatus(const QString &url, const QString &status) {
+    TvTarget *tv = findTarget(url);
+    if (!tv || tv->status == status)
+        return;
+    tv->status = status;
+    emit discoveredTvsChanged();
+}
+
+QString Backend::targetFailureStatus(const QByteArray &body) const {
+    const int error = upnpErrorCode(body);
+    if (error <= 0)
+        return tr("Something went wrong. Check that the TV is on and on the same network.");
+    return tr("The TV returned error %1.").arg(error);
+}
+
+QList<Backend::TvTarget> Backend::selectedExtraTvs() const {
+    QList<TvTarget> extras;
+    for (const TvTarget &tv : m_targets) {
+        if (tv.selected && !tv.descriptionUrl.isEmpty() && tv.descriptionUrl != m_descriptionUrl)
+            extras.append(tv);
+    }
+    return extras;
+}
+
+bool Backend::primaryIsSelected() const {
+    for (const TvTarget &tv : m_targets) {
+        if (tv.descriptionUrl == m_descriptionUrl)
+            return tv.selected;
+    }
+    return true;
+}
+
+void Backend::fetchDiscoveredDescription(const QUrl &url, const std::function<void(bool)> &done) {
+    httpGet(url, [this, url, done](bool ok, const QByteArray &body, int) {
+        QString name, model, control, renderingControl;
+        if (!ok || !parseDescription(body, &name, &model, &control, &renderingControl)) {
+            done(false);
+            return;
+        }
+        registerDiscoveredTv(url.toString(), name, model, control, renderingControl);
+        done(true);
+    });
 }
 
 void Backend::verifySelectedTv(bool scanOnFailure) {
@@ -1241,6 +1355,10 @@ void Backend::scan() {
     setState(State::Scanning);
     m_scanIsSsdpPhase = true;
     m_scanQueue.clear();
+    m_scanFoundAny = false;
+    m_targets.clear();
+    if (!m_descriptionUrl.isEmpty())
+        registerDiscoveredTv(m_descriptionUrl, m_tvName, m_tvModel, m_controlUrl, m_renderingControlUrl);
     const QString message = "M-SEARCH * HTTP/1.1\r\n"
                             "HOST: 239.255.255.250:1900\r\n"
                             "MAN: \"ssdp:discover\"\r\n"
@@ -1281,6 +1399,11 @@ void Backend::finishScan(bool found) {
         applyMuted(false);
         resetPlaybackDetails();
     }
+    if (found && m_descriptionUrl.isEmpty() && !m_targets.isEmpty()) {
+        adoptDescription(m_targets.first().descriptionUrl, m_targets.first().name, m_targets.first().model, m_targets.first().controlUrl);
+        m_renderingControlUrl = m_targets.first().renderingControlUrl;
+        fetchVolumeState([] {});
+    }
     emit scanningChanged();
     setState(State::Ready);
     emit scanFinished(found);
@@ -1307,28 +1430,20 @@ void Backend::probeHosts() {
             if (m_scanning && ok) {
                 QString name, model, control, renderingControl;
                 if (parseDescription(body, &name, &model, &control, &renderingControl)) {
-                    const QString descUrl = "http://" + host + ":9197/dmr";
-                    adoptDescription(descUrl, name, model, control);
-                    m_renderingControlUrl =
-                        renderingControl.isEmpty() ? QString() : QUrl(descUrl).resolved(QUrl(renderingControl)).toString();
-                    applyVolume(0, false);
-                    applyMuted(false);
-                    resetSeekProbe();
-                    finishScan(true);
-                    fetchVolumeState([] {});
-                    return;
+                    registerDiscoveredTv("http://" + host + ":9197/dmr", name, model, control, renderingControl);
+                    m_scanFoundAny = true;
                 }
             }
             if (m_scanning) {
                 if (m_scanQueue.isEmpty() && m_scanInFlight == 0)
-                    finishScan(false);
+                    finishScan(m_scanFoundAny);
                 else
                     probeHosts();
             }
         });
     }
     if (m_scanning && m_scanQueue.isEmpty() && m_scanInFlight == 0)
-        finishScan(false);
+        finishScan(m_scanFoundAny);
 }
 
 // --- stream detection -------------------------------------------------------
@@ -1899,6 +2014,19 @@ void Backend::cast() {
     // through to it, and for a remote one the fetch re-enters cast().
     if (isPlaylistSource(m_sourceUrl) && expandPlaylistForCast())
         return;
+    if (!primaryIsSelected()) {
+        const QList<TvTarget> extras = selectedExtraTvs();
+        if (extras.isEmpty()) {
+            setState(State::Error, -26);
+            emit castFinished(false);
+            return;
+        }
+        adoptDescription(extras.first().descriptionUrl, extras.first().name, extras.first().model,
+                         extras.first().controlUrl);
+        m_renderingControlUrl = extras.first().renderingControlUrl;
+        if (extras.first().controlUrl.isEmpty())
+            m_controlUrl.clear();
+    }
     m_playlistDepth = 0;
     // A fresh cast supersedes any conversion offered for the last failure.
     clearConvertOffer();
@@ -1984,6 +2112,7 @@ void Backend::startCast() {
         }
         const QString metadata = didlMetadata(title, url, mime, features, servedSubtitleUrl());
         const QString inner = setUriInner(url, metadata);
+        castToSelectedExtras(inner);
         soapCall("SetAVTransportURI", inner, [this](bool ok, const QByteArray &body, int) {
             if (abortCastIfScreenDead())
                 return;
@@ -1993,6 +2122,7 @@ void Backend::startCast() {
                 } else {
                     setBusy(false);
                     const int error = upnpErrorCode(body);
+                    setTargetStatus(m_descriptionUrl, targetFailureStatus(body));
                     // Offer before teardown: snapshotSource() still sees a
                     // live screen cast and declines to convert its URL.
                     offerConversionForError(error);
@@ -2028,6 +2158,7 @@ void Backend::playTransport(int retriesLeft) {
                      setBusy(false);
                      m_playing = true;
                      m_paused = false;
+                     setTargetStatus(m_descriptionUrl, tr("Playing on %1").arg(m_tvName));
                      emit playbackChanged();
                      // A new playback earns a fresh seek probe.
                      resetPlaybackDetails();
@@ -2044,12 +2175,47 @@ void Backend::playTransport(int retriesLeft) {
                      reconnectFailed();
                  } else {
                      setBusy(false);
+                     setTargetStatus(m_descriptionUrl, targetFailureStatus(body));
                      // Offer before teardown, as in SetAVTransportURI above.
                      offerConversionForError(error);
                      teardownScreenCast();
                      setState(State::Error, error);
                  }
                  emit castFinished(false);
+             });
+}
+
+void Backend::castToSelectedExtras(const QString &inner) {
+    for (const TvTarget &tv : selectedExtraTvs())
+        castToExtraTv(tv, inner);
+}
+
+void Backend::castToExtraTv(TvTarget tv, const QString &inner) {
+    if (tv.controlUrl.isEmpty()) {
+        fetchDiscoveredDescription(QUrl(tv.descriptionUrl), [this, tv, inner](bool ok) {
+            if (!ok) {
+                setTargetStatus(tv.descriptionUrl, targetFailureStatus({}));
+                return;
+            }
+            if (TvTarget *fresh = findTarget(tv.descriptionUrl))
+                castToExtraTv(*fresh, inner);
+        });
+        return;
+    }
+    soapCall(QStringLiteral("AVTransport"), tv.controlUrl, QStringLiteral("SetAVTransportURI"), inner,
+             [this, tv](bool ok, const QByteArray &body, int) {
+                 if (!ok) {
+                     setTargetStatus(tv.descriptionUrl, targetFailureStatus(body));
+                     return;
+                 }
+                 soapCall(QStringLiteral("AVTransport"), tv.controlUrl, QStringLiteral("Play"),
+                          QStringLiteral("<InstanceID>0</InstanceID><Speed>1</Speed>"),
+                          [this, tv](bool playOk, const QByteArray &playBody, int) {
+                              const int error = upnpErrorCode(playBody);
+                              const QString status = (playOk || error == 701) ? tr("Playing on %1").arg(tv.name)
+                                                                                 : targetFailureStatus(playBody);
+                              setTargetStatus(tv.descriptionUrl, status);
+                          });
              });
 }
 
@@ -2060,16 +2226,36 @@ void Backend::pauseToggle() {
     const QString inner = m_playing ? "<InstanceID>0</InstanceID>"
                                     : "<InstanceID>0</InstanceID><Speed>1</Speed>";
     setBusy(true);
-    soapCall(action, inner, [this](bool ok, const QByteArray &body, int) {
+    soapCall(action, inner, [this, action](bool ok, const QByteArray &body, int) {
         setBusy(false);
         if (!ok) {
+            setTargetStatus(m_descriptionUrl, targetFailureStatus(body));
             setState(State::Error, upnpErrorCode(body));
             emit actionFinished(false);
             return;
         }
+        setTargetStatus(m_descriptionUrl, action == "Pause" ? tr("Paused on %1").arg(m_tvName) : tr("Playing on %1").arg(m_tvName));
         refreshState();
         emit actionFinished(true);
     });
+    pauseSelectedExtras(action);
+}
+
+void Backend::pauseSelectedExtras(const QString &action) {
+    const QString inner =
+        action == "Pause" ? QStringLiteral("<InstanceID>0</InstanceID>")
+                          : QStringLiteral("<InstanceID>0</InstanceID><Speed>1</Speed>");
+    for (const TvTarget &tv : selectedExtraTvs()) {
+        if (tv.controlUrl.isEmpty())
+            continue;
+        soapCall(QStringLiteral("AVTransport"), tv.controlUrl, action, inner,
+                 [this, tv, action](bool ok, const QByteArray &body, int) {
+                     const QString status = ok ? (action == "Pause" ? tr("Paused on %1").arg(tv.name)
+                                                                    : tr("Playing on %1").arg(tv.name))
+                                               : targetFailureStatus(body);
+                     setTargetStatus(tv.descriptionUrl, status);
+                 });
+    }
 }
 
 void Backend::stop() {
@@ -2083,8 +2269,10 @@ void Backend::stop() {
         m_watchdogAttempts = 0;
         setReconnecting(false);
         teardownScreenCast();
+        stopSelectedExtras();
         m_playing = false;
         m_paused = false;
+        setTargetStatus(m_descriptionUrl, tr("Stopped."));
         emit playbackChanged();
         setState(State::Stopped);
         emit actionFinished(true);
@@ -2103,6 +2291,7 @@ void Backend::stop() {
     m_watchdogAttempts = 0;
     setReconnecting(false);
     setBusy(true);
+    stopSelectedExtras();
     stopTransport(2);
 }
 
@@ -2121,6 +2310,7 @@ void Backend::stopTransport(int retriesLeft) {
                               setBusy(false);
                               m_playing = false;
                               m_paused = false;
+                              setTargetStatus(m_descriptionUrl, tr("Stopped."));
                               m_watchdogAttempts = 0;
                               setReconnecting(false);
                               teardownScreenCast();
@@ -2128,6 +2318,32 @@ void Backend::stopTransport(int retriesLeft) {
                               resetPlaybackDetails();
                               setState(State::Stopped);
                               emit actionFinished(true);
+                          });
+             });
+}
+
+void Backend::stopSelectedExtras() {
+    for (const TvTarget &tv : selectedExtraTvs()) {
+        if (!tv.controlUrl.isEmpty())
+            stopExtraTv(tv);
+    }
+}
+
+void Backend::stopExtraTv(TvTarget tv) {
+    const ReplyCallback settled = [this, tv](bool ok, const QByteArray &body, int) {
+        setTargetStatus(tv.descriptionUrl, ok ? tr("Stopped.") : targetFailureStatus(body));
+    };
+    soapCall(QStringLiteral("AVTransport"), tv.controlUrl, QStringLiteral("Stop"),
+             QStringLiteral("<InstanceID>0</InstanceID>"), [this, tv, settled](bool, const QByteArray &, int) {
+                 soapCall(QStringLiteral("AVTransport"), tv.controlUrl, QStringLiteral("GetTransportInfo"),
+                          QStringLiteral("<InstanceID>0</InstanceID>"),
+                          [this, tv, settled](bool ok, const QByteArray &body, int) {
+                              if (ok && transportStateFromXml(body).contains("PAUSED")) {
+                                  soapCall(QStringLiteral("AVTransport"), tv.controlUrl, QStringLiteral("Stop"),
+                                           QStringLiteral("<InstanceID>0</InstanceID>"), settled);
+                                  return;
+                              }
+                              settled(ok, body, 0);
                           });
              });
 }
@@ -2395,6 +2611,7 @@ void Backend::refreshState() {
                          m_paused = false;
                          emit playbackChanged();
                      }
+                     setTargetStatus(m_descriptionUrl, tr("Playing on %1").arg(m_tvName));
                      setState(State::Playing);
                  } else if (state.startsWith("PAUSED")) {
                      m_watchdogTimer->stop();
@@ -2405,6 +2622,7 @@ void Backend::refreshState() {
                          m_paused = true;
                          emit playbackChanged();
                      }
+                     setTargetStatus(m_descriptionUrl, tr("Paused on %1").arg(m_tvName));
                      setState(State::Paused);
                  } else if (state == "STOPPED" || state == "NO_MEDIA_PRESENT") {
                      if (m_playing || m_paused) {
