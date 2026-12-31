@@ -727,7 +727,7 @@ QString Backend::didlMetadata(const QString &title, const QUrl &url) {
 }
 
 QString Backend::didlMetadata(const QString &title, const QUrl &url, const QString &mimeOverride,
-                              const QString &features) {
+                              const QString &features, const QString &subtitleUrl) {
     QString shown = title.trimmed();
     if (shown.isEmpty()) {
         shown = QFileInfo(url.path()).fileName();
@@ -740,15 +740,26 @@ QString Backend::didlMetadata(const QString &title, const QUrl &url, const QStri
     const QString upnpClass = mime.startsWith("video/") || mime.isEmpty()
                                   ? "object.item.videoItem"
                                   : "object.item";
+    // The caption goes out two ways, since renderers read two: a text/srt
+    // res for generic players and Samsung's sec:CaptionInfoEx (with its
+    // namespace declared on the root) for Samsung sets. Both appear only
+    // with a subtitle, so every other item's metadata is what it always was.
+    const QString secNamespace = subtitleUrl.isEmpty() ? QString() : " xmlns:sec=\"http://sec.co.kr/\"";
+    const QString caption = subtitleUrl.isEmpty()
+                                ? QString()
+                                : "<res protocolInfo=\"http-get:*:text/srt:*\">" + xmlEscape(subtitleUrl)
+                                      + "</res><sec:CaptionInfoEx sec:type=\"srt\">" + xmlEscape(subtitleUrl)
+                                      + "</sec:CaptionInfoEx>";
     return "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
            "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
-           "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
-           "<item id=\"0\" parentID=\"-1\" restricted=\"false\">"
-           "<dc:title>" + xmlEscape(shown) + "</dc:title>"
-           "<upnp:class>" + upnpClass + "</upnp:class>"
-           "<res protocolInfo=\"" + protocolInfoFor(url, mimeOverride, features) + "\">"
+           "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"" + secNamespace + ">"
+           + "<item id=\"0\" parentID=\"-1\" restricted=\"false\">"
+           + "<dc:title>" + xmlEscape(shown) + "</dc:title>"
+           + "<upnp:class>" + upnpClass + "</upnp:class>"
+           + "<res protocolInfo=\"" + protocolInfoFor(url, mimeOverride, features) + "\">"
            + xmlEscape(url.toString()) + "</res>"
-           "</item></DIDL-Lite>";
+           + caption
+           + "</item></DIDL-Lite>";
 }
 
 QByteArray Backend::soapEnvelope(const QString &action, const QString &inner, const QString &service) {
@@ -799,6 +810,26 @@ QString Backend::mediaKindForPath(const QString &path) {
     if (suffix == "mp3" || suffix == "m4a" || suffix == "aac" || suffix == "wav" || suffix == "flac"
         || suffix == "ogg")
         return "audio";
+    return {};
+}
+
+QString Backend::subtitlePathFor(const QString &mediaPath) {
+    const QFileInfo media(mediaPath);
+    if (!media.isFile())
+        return {};
+    const QString base = media.absolutePath() + '/' + media.completeBaseName();
+    const QString exact = base + ".srt";
+    if (QFileInfo::exists(exact))
+        return exact;
+    // Language-tagged companions (`movie.pt-br.srt`): the first name in
+    // sort order wins, since only one caption can be offered.
+    const QRegularExpression tagged(
+        '^' + QRegularExpression::escape(media.completeBaseName()) + R"(\.[A-Za-z]{2,8}(?:-[A-Za-z]{2,8})?\.srt$)");
+    const QStringList names = QDir(media.absolutePath()).entryList(QDir::Files, QDir::Name);
+    for (const QString &name : names) {
+        if (tagged.match(name).hasMatch())
+            return media.absolutePath() + '/' + name;
+    }
     return {};
 }
 
@@ -1555,6 +1586,16 @@ bool Backend::servingFile() const {
     return m_server && m_server->isServing();
 }
 
+QString Backend::servedSubtitleUrl() const {
+    if (m_subtitlePath.isEmpty() || !servingFile())
+        return {};
+    if (m_sourceUrl != m_server->url())
+        return {};
+    if (!QFileInfo::exists(m_subtitlePath))
+        return {};
+    return m_server->subtitleUrl();
+}
+
 bool Backend::serveFile(const QString &path) {
     if (mediaKindForPath(path).isEmpty() || !QFileInfo::exists(path)) {
         setState(State::Error, 0);
@@ -1564,11 +1605,13 @@ bool Backend::serveFile(const QString &path) {
     // capture first, so nothing is left feeding a stream nobody plays.
     if (m_screenCasting)
         teardownScreenCast();
-    if (!m_server->start(path, lanIpv4())) {
+    const QString subtitlePath = subtitlePathFor(path);
+    if (!m_server->start(path, lanIpv4(), subtitlePath)) {
         setState(State::Error, 0);
         return false;
     }
     m_servedFilePath = path;
+    m_subtitlePath = subtitlePath;
     setSourceUrl(m_server->url());
     m_sourceLabel = QFileInfo(path).fileName();
     emit sourceChanged();
@@ -1607,6 +1650,7 @@ void Backend::startLiveCast(quint32 pipewireNodeId) {
     // would still work, but the TV's firewall rule names 18081.
     m_server->stop();
     m_servedFilePath.clear();
+    m_subtitlePath.clear();
     if (!m_liveServer->start(lanIpv4())) {
         failScreenCast(-24);
         return;
@@ -2084,7 +2128,7 @@ void Backend::startCast() {
             resolveWebPage(QUrl(m_sourceUrl));
             return;
         }
-        const QString metadata = didlMetadata(title, url, mime, features);
+        const QString metadata = didlMetadata(title, url, mime, features, servedSubtitleUrl());
         const QString inner = setUriInner(url, metadata);
         castToSelectedExtras(inner);
         soapCall("SetAVTransportURI", inner, [this](bool ok, const QByteArray &body, int) {

@@ -23,6 +23,8 @@ QString contentTypeForPath(const QString &path) {
         return "video/vnd.dlna.mpeg-tts";
     if (suffix == "mpg" || suffix == "mpeg")
         return "video/mpeg";
+    if (suffix == "srt")
+        return "text/srt";
     if (suffix == "mp3")
         return "audio/mpeg";
     if (suffix == "m4a")
@@ -34,10 +36,11 @@ QString contentTypeForPath(const QString &path) {
 
 FileServer::FileServer(QObject *parent) : QTcpServer(parent) {}
 
-bool FileServer::start(const QString &filePath, const QString &hostIp) {
+bool FileServer::start(const QString &filePath, const QString &hostIp, const QString &subtitlePath) {
     if (!QFileInfo::exists(filePath))
         return false;
     m_filePath = filePath;
+    m_subtitlePath = QFileInfo::exists(subtitlePath) ? subtitlePath : QString();
     m_hostIp = hostIp;
     if (isListening())
         return true;
@@ -64,6 +67,12 @@ QString FileServer::url() const {
     if (!isListening() || m_hostIp.isEmpty())
         return {};
     return "http://" + m_hostIp + ':' + QString::number(serverPort()) + "/file";
+}
+
+QString FileServer::subtitleUrl() const {
+    if (!isListening() || m_hostIp.isEmpty() || m_subtitlePath.isEmpty())
+        return {};
+    return "http://" + m_hostIp + ':' + QString::number(serverPort()) + "/subtitle.srt";
 }
 
 void FileServer::incomingConnection(qintptr socketDescriptor) {
@@ -104,14 +113,23 @@ void FileServer::respond(QTcpSocket *socket, Session *session, const QString &he
     const QString method = requestLine.value(0);
     const QString path = requestLine.value(1).split('?').value(0);
     const QString dlnaFeatures = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+    const bool wantsSubtitle = path == "/subtitle.srt";
+    const QString servedPath = wantsSubtitle ? m_subtitlePath : m_filePath;
+    // Samsung sets ask for the caption with a header on the video request
+    // itself (getCaptionInfo.sec: 1) and read its URL back from the answer;
+    // the DIDL-Lite reference alone is not fetched on a pushed cast.
+    const bool captionAsked = !wantsSubtitle && !m_subtitlePath.isEmpty()
+                              && headers.contains("getCaptionInfo.sec", Qt::CaseInsensitive);
 
     auto writeHeaders = [&](int status, const QString &statusText, qint64 length, qint64 rangeStart = 0,
                             qint64 rangeEnd = -1, qint64 total = 0) {
         QString response = "HTTP/1.1 " + QString::number(status) + ' ' + statusText + "\r\n"
-                           + "Content-Type: " + contentTypeForPath(m_filePath) + "\r\n"
+                           + "Content-Type: " + contentTypeForPath(servedPath) + "\r\n"
                            + "contentFeatures.dlna.org: " + dlnaFeatures + "\r\n"
                            + "Accept-Ranges: bytes\r\n"
                            + "transferMode.dlna.org: Streaming\r\n";
+        if (captionAsked)
+            response += "CaptionInfo.sec: " + subtitleUrl() + "\r\n";
         if (rangeEnd >= 0)
             response += "Content-Range: bytes " + QString::number(rangeStart) + '-'
                         + QString::number(rangeEnd) + '/' + QString::number(total) + "\r\n";
@@ -120,13 +138,23 @@ void FileServer::respond(QTcpSocket *socket, Session *session, const QString &he
         socket->write(response.toUtf8());
     };
 
-    if (path != "/file" || (method != "GET" && method != "HEAD")) {
+    if (method != "GET" && method != "HEAD") {
+        writeHeaders(404, "Not Found", 0);
+        socket->disconnectFromHost();
+        return;
+    }
+    if (path != "/file" && !wantsSubtitle) {
+        writeHeaders(404, "Not Found", 0);
+        socket->disconnectFromHost();
+        return;
+    }
+    if (wantsSubtitle && m_subtitlePath.isEmpty()) {
         writeHeaders(404, "Not Found", 0);
         socket->disconnectFromHost();
         return;
     }
 
-    session->file.setFileName(m_filePath);
+    session->file.setFileName(servedPath);
     if (!session->file.open(QIODevice::ReadOnly)) {
         writeHeaders(500, "Internal Server Error", 0);
         socket->disconnectFromHost();
