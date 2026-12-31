@@ -655,6 +655,82 @@ private slots:
         const QByteArray envelope = Backend::soapEnvelope("Play", "<InstanceID>0</InstanceID>");
         QVERIFY(envelope.contains("<u:Play "));
         QVERIFY(envelope.contains("<InstanceID>0</InstanceID>"));
+        // No subtitle offered: the metadata is exactly the shape above, with
+        // no Samsung namespace leaking into ordinary casts.
+        QVERIFY(!metadata.contains("sec:"));
+        QVERIFY(!metadata.contains("CaptionInfo"));
+    }
+
+    void metadataOffersExternalSubtitleForSamsung() {
+        const QString sub = "http://192.168.1.14:18081/subtitle.srt";
+        const QString metadata = Backend::didlMetadata("T", QUrl("http://192.168.1.14:18081/file"), "video/mp4",
+                                                       "*", sub);
+        QVERIFY(metadata.contains("xmlns:sec=\"http://sec.co.kr/\""));
+        QVERIFY(metadata.contains("<res protocolInfo=\"http-get:*:text/srt:*\">" + sub + "</res>"));
+        QVERIFY(metadata.contains("<sec:CaptionInfoEx sec:type=\"srt\">" + sub + "</sec:CaptionInfoEx>"));
+        // The video res the TV accepts is unchanged by adding the caption.
+        QVERIFY(metadata.contains("DLNA.ORG_PN=AVC_MP4_HD_720p_AAC"));
+    }
+
+    void subtitleCompanionDiscovery() {
+        QTemporaryDir dir;
+        const QString movie = dir.filePath("movie.mp4");
+        QVERIFY(write(movie, "fake-movie"));
+        QCOMPARE(Backend::subtitlePathFor(movie), QString());
+        QCOMPARE(Backend::subtitlePathFor(dir.filePath("gone.mp4")), QString());
+
+        // Another movie's companion and non-.srt files do not count.
+        QVERIFY(write(dir.filePath("other.en.srt"), "1"));
+        QVERIFY(write(dir.filePath("movie.ass"), "1"));
+        QCOMPARE(Backend::subtitlePathFor(movie), QString());
+
+        // Language-tagged variants match; the first in name order wins.
+        QVERIFY(write(dir.filePath("movie.pt-br.srt"), "1"));
+        QVERIFY(write(dir.filePath("movie.en.srt"), "1"));
+        QCOMPARE(Backend::subtitlePathFor(movie), dir.filePath("movie.en.srt"));
+
+        // The exact-name companion beats every tagged variant.
+        QVERIFY(write(dir.filePath("movie.srt"), "1"));
+        QCOMPARE(Backend::subtitlePathFor(movie), dir.filePath("movie.srt"));
+    }
+
+    void fileServerServesCompanionSubtitleAndCaptionHeader() {
+        QTemporaryDir dir;
+        const QString movie = dir.filePath("clip.mkv");
+        const QString subs = dir.filePath("clip.srt");
+        QVERIFY(write(movie, "0123456789abcdef"));
+        QVERIFY(write(subs, "1\n00:00:01,000 --> 00:00:02,000\nHello\n"));
+        FileServer server;
+        QVERIFY(server.start(movie, "127.0.0.1", subs));
+        const QUrl url(server.url());
+        QCOMPARE(QUrl(server.subtitleUrl()).path(), QString("/subtitle.srt"));
+        auto exchange = [&](const QByteArray &request) {
+            QTcpSocket socket;
+            socket.connectToHost(url.host(), quint16(url.port()));
+            if (!socket.waitForConnected(3000))
+                return QByteArray();
+            QEventLoop loop;
+            QTimer::singleShot(8000, &loop, &QEventLoop::quit);
+            QObject::connect(&socket, &QTcpSocket::disconnected, &loop, &QEventLoop::quit);
+            socket.write(request);
+            loop.exec();
+            return socket.readAll();
+        };
+        const QByteArray sub = exchange("GET /subtitle.srt HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(sub.startsWith("HTTP/1.1 200"));
+        QVERIFY(sub.contains("Content-Type: text/srt"));
+        QVERIFY(sub.endsWith("Hello\n"));
+
+        // The Samsung ask: getCaptionInfo.sec on the video request is
+        // answered with the caption URL; without the ask, no header.
+        const QByteArray asked = exchange("HEAD /file HTTP/1.1\r\nHost: x\r\ngetCaptionInfo.sec: 1\r\n\r\n");
+        QVERIFY(asked.contains("CaptionInfo.sec: " + server.subtitleUrl().toUtf8()));
+        const QByteArray unasked = exchange("HEAD /file HTTP/1.1\r\nHost: x\r\n\r\n");
+        QVERIFY(!unasked.contains("CaptionInfo.sec:"));
+        // No companion configured: nothing to serve, nothing to answer.
+        FileServer bare;
+        QVERIFY(bare.start(movie, "127.0.0.1"));
+        QVERIFY(bare.subtitleUrl().isEmpty());
     }
 
     void descriptionParsingNeedsAMediaRenderer() {
@@ -902,6 +978,47 @@ private slots:
         QCOMPARE(backend.recentSources().first().toMap().value("url").toString(), movie);
         QVERIFY(tv.lastSetBody.contains("/file"));
         QVERIFY(!tv.lastSetBody.contains("file://"));
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
+    }
+
+    void localFileCastOffersCompanionSubtitle() {
+        QTemporaryDir dir;
+        const QString movie = dir.filePath("movie.mp4");
+        QVERIFY(write(movie, "fake-movie-bytes"));
+        QVERIFY(write(dir.filePath("movie.srt"), "1\n00:00:01,000 --> 00:00:02,000\nHello\n"));
+        FakeTv tv;
+        QVERIFY(tv.start());
+        Backend backend(nullptr, static_cast<QObject *>(nullptr), dir.filePath("history.json"));
+        backend.setDescriptionUrl(tv.descriptionUrl());
+        backend.setSourceUrl("file://" + movie);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
+        // The SetAVTransportURI metadata offers the served companion both
+        // ways a renderer may read it: a text/srt res and sec:CaptionInfoEx.
+        QVERIFY(tv.lastSetBody.contains("/subtitle.srt"));
+        QVERIFY(tv.lastSetBody.contains("text/srt"));
+        QVERIFY(tv.lastSetBody.contains("CaptionInfoEx"));
+        // Let the cast's confirming refresh finish, or stop() lands while
+        // the cast is still busy and is dropped without reaching the TV.
+        waitForCastRefreshToSettle(backend);
+        backend.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
+        // The stop's confirming poll outlives the Stop itself; a cast
+        // started while it is in flight would be dropped as busy.
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.busy(), 8000);
+
+        // Without a companion beside the file, the cast offers none.
+        const QString bare = dir.filePath("bare.mp4");
+        QVERIFY(write(bare, "fake-movie-bytes"));
+        tv.lastSetBody.clear();
+        tv.actions.clear();
+        backend.setSourceUrl("file://" + bare);
+        backend.cast();
+        QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Play"), 8000);
+        QVERIFY(!tv.lastSetBody.contains("CaptionInfoEx"));
+        QVERIFY(!tv.lastSetBody.contains("/subtitle.srt"));
+        waitForCastRefreshToSettle(backend);
         backend.stop();
         QTRY_VERIFY_WITH_TIMEOUT(tv.actions.contains("Stop"), 8000);
     }
