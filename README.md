@@ -54,9 +54,16 @@ the TV already understands.
    closes, the network drops), it re-issues `SetAVTransportURI` + `Play`
    for the same stream up to three times with backoff, showing
    "Reconnecting in …" meanwhile. Pressing **Stop** ends the session, and
-   the watchdog never revives a stop you asked for. When the TV instead
-   rejects the format itself — a 714/716 answer to Set/Play, or a stop
-   right after Play — Beam offers **Convert to MP4** in the same window;
+   the watchdog never revives a stop you asked for. While a cast plays,
+   Beam's position poll also remembers where it got to, per source and
+   with the duration the TV reported, in the history file below. Casting
+   the same source again then tries one best-effort Seek back to that
+   spot: a TV that accepts it resumes there, and one that refuses Seek
+   (the Samsung UN43NU7100 does) simply plays from the start and the
+   saved position is dropped — as it is when the duration no longer
+   matches, meaning the source changed under the same URL. When the TV
+   instead rejects the format itself — a 714/716 answer to Set/Play, or a
+   stop right after Play — Beam offers **Convert to MP4** in the same window;
    the click transcodes the original stream with `ffmpeg` to H.264 Main +
    AAC, serves the MP4 from Beam's own file server, and casts that.
    Converting is opt-in only, shows its progress, and can be cancelled. A
@@ -89,10 +96,11 @@ the TV already understands.
    subtitles and extra audio tracks do not survive a conversion.
    `.ass`/`.vtt` companions are not offered: no `sec:type` for them is
    attested on the UN43NU7100, so Beam does not guess.
-4. **Skip the ritual next time.** Beam remembers the TVs it has found and
-   the last 10 sources it successfully cast (URLs and files) in
-   `history.json` in its app data folder (`~/.local/share/beam`). A known
-   TV is preselected on open and checked directly at its saved address —
+4. **Skip the ritual next time.** Beam remembers the TVs it has found, the
+   last 10 sources it successfully cast (URLs and files), and where each
+   source's playback got to, in `history.json` in its app data folder
+   (`~/.local/share/beam`). A known TV is preselected on open and checked
+   directly at its saved address —
    by its mDNS name, then by scan, when the address stops answering — and
    the **Recent** list recasts a source with one click. **Clear** empties
    the list; a TV that no longer answers or a file that is gone stays listed
@@ -204,6 +212,9 @@ For scripts and agents; every command takes `--json` and exits 0 or 1.
   Seek — the Samsung UN43NU7100 does. Beam probes Seek once per playback
   (by seeking to the current position) and disables dragging when the TV
   answers with an error; use the TV's own controls to move in the stream.
+  The same refusal applies to resuming: casting the same source again
+  tries to seek back to where playback stopped, a refusing TV just starts
+  from the beginning, and the saved position is dropped.
   The volume slider likewise stays disabled on a TV with no
   RenderingControl service in its description.
 - **A saved TV shows as unavailable.** It did not answer at its saved
@@ -254,8 +265,8 @@ parsing, and the queue a playlist source becomes), with
 `src/portalscreencapturer.{h,cpp}` (the portal picker, behind
 `src/screencapturer.h`), `src/gstscreenencoder.{h,cpp}` (the encoding
 pipeline, behind `src/screenencoder.h`) and `src/liveserver.{h,cpp}`
-(serving the live TS), and `src/history.{h,cpp}` (saved TVs
-and recent sources, one JSON file saved atomically), and
+(serving the live TS), and `src/history.{h,cpp}` (saved TVs,
+recent sources and playback positions, one JSON file saved atomically), and
 `src/ffmpegtranscoder.{h,cpp}` behind the `src/transcoder.h` seam (the
 ffmpeg conversion a codec rejection offers); `src/Main.qml`
 is layout and keys only, and `src/main.cpp` carries the CLI. Tests drive the

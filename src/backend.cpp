@@ -1137,6 +1137,22 @@ bool Backend::playlistItemEnded(int positionSeconds, int durationSeconds, qint64
     return elapsedMs >= 15000 || positionSeconds > 5;
 }
 
+Backend::ResumeAction Backend::resumeAction(int savedSeconds, int savedDurationSeconds, int currentSeconds,
+                                            int currentDurationSeconds) {
+    if (savedSeconds <= 0)
+        return ResumeAction::Discard;
+    if (savedDurationSeconds > 0 && savedSeconds >= savedDurationSeconds)
+        return ResumeAction::Discard;
+    if (currentDurationSeconds > 0 && savedSeconds >= currentDurationSeconds)
+        return ResumeAction::Discard;
+    if (savedDurationSeconds > 0 && currentDurationSeconds > 0
+        && savedDurationSeconds != currentDurationSeconds)
+        return ResumeAction::Discard;
+    if (currentSeconds >= savedSeconds)
+        return ResumeAction::AlreadyThere;
+    return ResumeAction::Seek;
+}
+
 // --- network primitives -------------------------------------------------------
 
 void Backend::httpGet(const QUrl &url, ReplyCallback callback) {
@@ -2030,6 +2046,8 @@ void Backend::cast() {
     m_playlistDepth = 0;
     // A fresh cast supersedes any conversion offered for the last failure.
     clearConvertOffer();
+    // ...and any resume the previous cast still owed the TV.
+    clearResumePending();
     captureCastSource();
     if (m_sourceUrl.startsWith("file://")) {
         if (!serveFile(QUrl(m_sourceUrl).toLocalFile())) {
@@ -2144,6 +2162,11 @@ void Backend::playTransport(int retriesLeft) {
                  if (ok || error == 701) {
                      // 701 is how Samsung answers Play while it transitions;
                      // the state refresh right after settles what is true.
+                     const bool wasReplay = m_replayInProgress;
+                     // The source as asked for, before serving or resolving
+                     // rewrote the URL: the key its position saves under.
+                     const QString castKey = !m_pendingSource.url.isEmpty() ? m_pendingSource.url
+                                                                            : snapshotSource().url;
                      m_replayInProgress = false;
                      m_screenPending = false;
                      m_sessionActive = true;
@@ -2155,6 +2178,15 @@ void Backend::playTransport(int retriesLeft) {
                          m_pendingSource = {};
                          emit historyChanged();
                      }
+                     m_castKey = castKey;
+                     // A fresh cast of a source watched before owes the TV
+                     // one best-effort seek back to where it got to; a
+                     // watchdog replay is the same session recovering, not
+                     // a recast, and never re-seeks.
+                     if (!wasReplay && !castKey.isEmpty())
+                         armResume(castKey);
+                     else
+                         clearResumePending();
                      setBusy(false);
                      m_playing = true;
                      m_paused = false;
@@ -2269,6 +2301,8 @@ void Backend::stop() {
         m_watchdogAttempts = 0;
         setReconnecting(false);
         teardownScreenCast();
+        m_castKey.clear();
+        clearResumePending();
         stopSelectedExtras();
         m_playing = false;
         m_paused = false;
@@ -2314,6 +2348,8 @@ void Backend::stopTransport(int retriesLeft) {
                               m_watchdogAttempts = 0;
                               setReconnecting(false);
                               teardownScreenCast();
+                              m_castKey.clear();
+                              clearResumePending();
                               emit playbackChanged();
                               resetPlaybackDetails();
                               setState(State::Stopped);
@@ -2378,7 +2414,72 @@ void Backend::applyPosition(int relSeconds, int durationSeconds) {
         return;
     m_positionSeconds = rel;
     m_durationSeconds = duration;
+    persistPosition();
     emit positionChanged();
+}
+
+QString Backend::playbackPositionKey() const {
+    if (m_screenCasting)
+        return {};
+    if (!m_castKey.isEmpty())
+        return m_castKey;
+    return snapshotSource().url;
+}
+
+void Backend::persistPosition() {
+    // While a resume seek is still owed, the TV's opening position (the
+    // start) must not overwrite the saved one it is about to be offered.
+    if (m_resumePending || (!m_playing && !m_paused))
+        return;
+    if (m_positionSeconds <= 0)
+        return;
+    const QString key = playbackPositionKey();
+    if (key.isEmpty())
+        return;
+    if (m_durationSeconds > 0 && m_positionSeconds >= m_durationSeconds) {
+        // Watched to the end: nothing left to resume.
+        m_history.clearPosition(key);
+        return;
+    }
+    int duration = m_durationSeconds;
+    if (duration == 0) {
+        // Keep the last duration the TV reported for this source, so a poll
+        // that cannot report one does not erase the stale check's baseline.
+        duration = m_history.positionFor(key).durationSeconds;
+    }
+    m_history.savePosition({key, m_positionSeconds, duration});
+}
+
+void Backend::armResume(const QString &key) {
+    const History::PlaybackPosition saved = m_history.positionFor(key);
+    if (saved.url.isEmpty() || saved.positionSeconds <= 0) {
+        clearResumePending();
+        return;
+    }
+    m_resumePending = true;
+    m_resumeKey = key;
+    m_resumeSeconds = saved.positionSeconds;
+    m_resumeDurationSeconds = saved.durationSeconds;
+    m_resumeAttempts = 0;
+}
+
+void Backend::clearResumePending() {
+    m_resumePending = false;
+    m_resumeKey.clear();
+    m_resumeSeconds = 0;
+    m_resumeDurationSeconds = 0;
+    m_resumeAttempts = 0;
+}
+
+void Backend::probeSeekIfNeeded(const std::function<void()> &done) {
+    // Learn whether this renderer seeks by seeking to where it already is:
+    // harmless when it accepts, and the error is the only way a refusing TV
+    // says so before anyone drags. Probing while paused or playing only; a
+    // live stream with no duration has nothing to drag to.
+    if (m_seekState == SeekState::Unknown && m_durationSeconds > 0 && (m_playing || m_paused))
+        seekInternal(m_positionSeconds, true, [done](bool) { done(); });
+    else
+        done();
 }
 
 void Backend::setSeekState(SeekState seekState) {
@@ -2475,6 +2576,15 @@ void Backend::seekInternal(int seconds, bool probe, const std::function<void(boo
                  if (ok) {
                      setSeekState(SeekState::Supported);
                      applyPosition(clamped, m_durationSeconds);
+                     if (!probe) {
+                         // An explicit seek is the viewer taking over from
+                         // the saved position, resume included; seeking
+                         // back to the start means watching from there, so
+                         // the saved spot is spent.
+                         clearResumePending();
+                         if (clamped == 0)
+                             m_history.clearPosition(playbackPositionKey());
+                     }
                  } else {
                      // A refusal settles it: the Samsung UN43NU7100 answers
                      // Seek with an error, and from here the progress bar
@@ -2510,17 +2620,74 @@ void Backend::fetchPositionInfo(const std::function<void()> &done) {
                      if (positionInfoFromXml(body, &rel, &duration))
                          applyPosition(rel >= 0 ? rel : m_positionSeconds, duration >= 0 ? duration : 0);
                  }
-                 // Learn whether this renderer seeks by seeking to where it
-                 // already is: harmless when it accepts, and the error is
-                 // the only way a refusing TV says so before anyone drags.
-                 // Probing while paused or playing only; a live stream with
-                 // no duration has nothing to drag to.
-                 if (generation == m_playGeneration && m_seekState == SeekState::Unknown && m_durationSeconds > 0
-                     && (m_playing || m_paused)) {
-                     seekInternal(m_positionSeconds, true, [done](bool) { done(); });
+                 // A Play that landed while this answer was in flight (the
+                 // queue advancing on the very poll that asked) makes the
+                 // rest of this poll stale: the new playback settles its own
+                 // resume and seek probe on its next poll.
+                 if (generation != m_playGeneration) {
+                     done();
                      return;
                  }
-                 done();
+                 // A fresh cast of a previously watched source first gets
+                 // its one best-effort seek back to the saved position,
+                 // settled against the duration this playback reports: a
+                 // refusal (the Samsung refuses Seek outright) or a stale
+                 // position drops the saved one and the cast simply plays
+                 // from the start. Only a 701 answer, still transitioning,
+                 // is retried on the next poll.
+                 if (m_resumePending && !ok) {
+                     done();
+                     return;
+                 }
+                 if (m_resumePending && (m_playing || m_paused)) {
+                     const ResumeAction action = resumeAction(m_resumeSeconds, m_resumeDurationSeconds,
+                                                              m_positionSeconds, m_durationSeconds);
+                     if (action != ResumeAction::Seek) {
+                         const QString key = m_resumeKey;
+                         clearResumePending();
+                         if (action == ResumeAction::Discard)
+                             m_history.clearPosition(key);
+                         // This poll's save was held back while the resume
+                         // was pending; settle it now that it is not, so a
+                         // paused-at position still becomes the saved one.
+                         persistPosition();
+                         probeSeekIfNeeded(done);
+                         return;
+                     }
+                     ++m_resumeAttempts;
+                     const int target = m_durationSeconds > 0 ? qMin(m_resumeSeconds, m_durationSeconds)
+                                                              : m_resumeSeconds;
+                     const QString inner = "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>"
+                                           + secondsToHms(target) + "</Target>";
+                     soapCall(QStringLiteral("Seek"), inner,
+                              [this, done, target](bool seekOk, const QByteArray &seekBody, int) {
+                                  if (seekOk) {
+                                      setSeekState(SeekState::Supported);
+                                      applyPosition(target, m_durationSeconds);
+                                      clearResumePending();
+                                      done();
+                                      return;
+                                  }
+                                  if (upnpErrorCode(seekBody) == 701 && m_resumeAttempts < 3) {
+                                      setSeekState(SeekState::Unknown);
+                                      done();
+                                      return;
+                                  }
+                                  const QString key = m_resumeKey;
+                                  clearResumePending();
+                                  m_history.clearPosition(key);
+                                  setSeekState(SeekState::Unsupported);
+                                  emit positionChanged();
+                                  done();
+                              },
+                              10000);
+                     return;
+                 }
+                 if (m_resumePending)
+                     // Playback already ended again; the saved position
+                     // stays for the next fresh cast to settle.
+                     clearResumePending();
+                 probeSeekIfNeeded(done);
              },
              5000);
 }
@@ -2643,6 +2810,8 @@ void Backend::refreshState() {
                          m_paused = false;
                          emit playbackChanged();
                          resetPlaybackDetails();
+                         m_castKey.clear();
+                         clearResumePending();
                          if (itemEnded) {
                              advanceQueue();
                          } else {
